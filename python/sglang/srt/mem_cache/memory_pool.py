@@ -5369,11 +5369,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and not use_dsa
             and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
         )
-        self.dsa_kv_cache_store_fp8 = (
-            use_dsa
-            and dtype == torch.float8_e4m3fn
-            and override_kv_cache_dim is not None
-        )
+        self.dsa_kv_cache_store_fp8 = self._is_dsa_kv_packed(override_kv_cache_dim)
         # When override_kv_cache_dim is provided with dsa model, we assume the
         # override kv cache dim is correct and use it directly.
         self.kv_cache_dim = (
@@ -5387,16 +5383,25 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         )
         self.kv_scale_buffer = None
 
-        self._create_buffers()
+        self._allocate_main_kv()
+        if not use_dsa:
+            # DSA will allocate indexer KV cache later and then log the total size
+            self._finalize_allocation_log(size)
 
+    def _is_dsa_kv_packed(self, override_kv_cache_dim: Optional[int]) -> bool:
+        return (
+            self.use_dsa
+            and self.dtype == torch.float8_e4m3fn
+            and override_kv_cache_dim is not None
+        )
+
+    def _allocate_main_kv(self):
+        self._create_buffers()
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,
             device=self.device,
         )
-        if not use_dsa:
-            # DSA will allocate indexer KV cache later and then log the total size
-            self._finalize_allocation_log(size)
 
     def get_device_pool_infos(self) -> tuple[DevicePoolInfo, ...]:
         from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
@@ -5711,9 +5716,13 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             cache_k = cache_k.to(self.dtype)
 
         if self.store_dtype != self.dtype:
-            dst[loc] = cache_k.view(self.store_dtype)
-        else:
-            dst[loc] = cache_k
+            cache_k = cache_k.view(self.store_dtype)
+        self._scatter_kv_rows(dst, loc, cache_k)
+
+    def _scatter_kv_rows(
+        self, dst_buffer: torch.Tensor, loc: torch.Tensor, cache_k: torch.Tensor
+    ) -> None:
+        dst_buffer[loc] = cache_k
 
     def _write_mla_kv_buffer(
         self,
@@ -6230,6 +6239,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 64,
                 128,
             ), f"XPU DSA requires page_size 64 or 128, got {physical_page_size}"
+        elif _is_npu:
+            pages_per_row = get_parallel().attn_dcp_size if dcp_replicated else 1
+            if (
+                physical_page_size <= 0
+                or physical_page_size * index_kpool * pages_per_row != page_size
+            ):
+                raise ValueError("NPU DSA requires aligned physical index pages")
         else:
             assert physical_page_size == 64, (
                 f"DSA requires 64-token physical pages, got page_size={self.page_size} "

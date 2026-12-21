@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -11,6 +12,44 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestQuantizedKVPool(unittest.TestCase):
+    def test_dsa_main_and_index_layers_skip_independently(self):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+
+        custom_pool = object()
+        with (
+            patch(
+                "sglang.srt.mem_cache.memory_pool.maybe_init_custom_mem_pool",
+                return_value=(True, custom_pool, None),
+            ),
+            patch.object(torch.cuda, "use_mem_pool") as use_pool,
+        ):
+            pool = DSATokenToKVPool(
+                size=128,
+                page_size=64,
+                kv_lora_rank=512,
+                dtype=torch.bfloat16,
+                qk_rope_head_dim=64,
+                layer_num=3,
+                device="cpu",
+                index_head_dim=128,
+                enable_memory_saver=False,
+                kv_cache_dim=576,
+                index_buf_size=128,
+                skip_kv_layers=[False, True, False],
+                skip_topk_layers=[True, False, False],
+            )
+        # Both the main rows and the index pages use the custom pool.
+        self.assertEqual(use_pool.call_count, 2)
+        use_pool.assert_called_with(custom_pool)
+        self.assertEqual([buf.shape[0] for buf in pool.kv_buffer], [192, 0, 192])
+        self.assertEqual(
+            [buf.numel() > 0 for buf in pool.index_key_cache.buffer],
+            [False, True, True],
+        )
+        self.assertEqual(
+            pool.data_ptrs.tolist(), [buf.data_ptr() for buf in pool.kv_buffer]
+        )
+
     def test_mla_fp4_move_kv_cache_moves_block_scales_with_data(self):
         """move_kv_cache carries each slot's block scales with its FP4 data;
         stale target scales would dequantize the moved data wrong."""

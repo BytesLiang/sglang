@@ -7,6 +7,7 @@ indexer paths. NPU extension modules are stubbed; no operator runs.
 
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -41,13 +42,24 @@ try:
         AscendAttnBackend,
         ForwardMetadata,
     )
+    from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+        LayerSplitNPUDSATokenToKVPoolV2,
+    )
     from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
-    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+        NPUDSATokenToKVPoolV2,
+        NPUIndexKeyCache,
+        NPUMLATokenToKVPool,
+        NPUMLATokenToKVPoolV2,
+    )
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload import (
         config as sparse_kv_config,
     )
-    from sglang.srt.layers.attention.dsa import dsa_npu_indexer
+    from sglang.srt.layers.attention.dsa import dsa_npu_indexer, kpool_plan
     from sglang.srt.layers.attention.dsa.dsa_npu_indexer import DSANPUIndexerMixin
+    from sglang.srt.layers.quantization.modelslim.schemes.modelslim_kv_cache import (
+        ModelSlimKVCacheLayout,
+    )
     from sglang.srt.mem_cache import kv_cache_configurator
     from sglang.srt.mem_cache.kv_cache_configurator import (
         KVCacheConfigurator,
@@ -58,7 +70,7 @@ try:
         configure_kv_cache_dtype,
         resolve_indexer_quant_mode,
     )
-    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, KVWriteLoc
     from sglang.srt.model_executor import pool_configurator
     from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
     from sglang.srt.runtime_context import get_context
@@ -195,7 +207,984 @@ def _build_pool(
         )
 
 
+class TestLayerwiseMlaPool(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch("sglang.srt.mem_cache.memory_pool._is_npu", True))
+        self.enterContext(memory_pool_npu.get_parallel().override(attn_dcp_size=1))
+
+        def gather_rows(kv_buffer, loc, latent, rope):
+            rows = kv_buffer.index_select(0, loc.long())
+            latent_width = latent.shape[-1]
+            latent.copy_(rows[..., :latent_width])
+            if rope is not None:
+                rope.copy_(rows[..., latent_width:])
+
+        def scatter_rows(cache, indices, updates, *, impl):
+            cache.index_copy_(0, indices.flatten().long(), updates)
+
+        self.enterContext(
+            patch(
+                "sglang.srt.mem_cache.memory_pool.get_mla_kv_buffer_triton",
+                new=gather_rows,
+            )
+        )
+        self.enterContext(
+            patch.object(
+                memory_pool_npu, "scatter_nd_update_", new=scatter_rows, create=True
+            )
+        )
+
+    @staticmethod
+    def _pool(
+        dtype,
+        *,
+        pool_cls=NPUMLATokenToKVPoolV2,
+        size=384,
+        page_size=128,
+        layer_num=3,
+        qk_rope_head_dim=64,
+        **kwargs,
+    ):
+        if issubclass(pool_cls, NPUDSATokenToKVPoolV2):
+            kwargs.setdefault("index_head_dim", INDEX_HEAD_DIM)
+        return pool_cls(
+            size=size,
+            page_size=page_size,
+            dtype=dtype,
+            kv_lora_rank=512,
+            qk_rope_head_dim=qk_rope_head_dim,
+            layer_num=layer_num,
+            start_layer=8,
+            end_layer=8 + layer_num,
+            device="cpu",
+            enable_memory_saver=False,
+            **kwargs,
+        )
+
+    def test_plain_rows_use_parent_allocation_and_layer_addresses(self):
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                pool = self._pool(dtype)
+                self.assertEqual(pool.model_layer_ids, (8, 9, 10))
+                self.assertEqual(pool.get_kv_size_bytes(), 3 * 589824)
+                self.assertEqual(
+                    pool.data_ptrs.tolist(), [buf.data_ptr() for buf in pool.kv_buffer]
+                )
+                key, value = pool.get_kv_buffer(10)
+                self.assertEqual(key.shape, (512, 1, 576))
+                self.assertEqual(value.stride(0), 576)
+                value[511].fill_(1)
+                self.assertTrue(key[511, :, :512].eq(1).all())
+                self.assertFalse(key[511, :, 512:].any())
+                self.assertFalse(pool.get_key_buffer(8)[511].any())
+
+    def test_gather_physical_slots_waits_for_selected_layer(self):
+        layer = SimpleNamespace(layer_id=8)
+        slots = torch.tensor([511, 128, 131, 128], dtype=torch.int32)
+        for pool_cls, dtype in (
+            (NPUMLATokenToKVPoolV2, torch.bfloat16),
+            (NPUDSATokenToKVPoolV2, torch.float16),
+        ):
+            with self.subTest(pool_cls=pool_cls, dtype=dtype):
+                pool = self._pool(dtype, pool_cls=pool_cls)
+                source = torch.arange(3 * 576).reshape(3, 1, 576).to(dtype)
+                pool.kv_buffer[2][[511, 128, 131]] = source
+                pool.layer_transfer_counter = MagicMock()
+                latent, rope = pool.get_mla_kv_buffer(
+                    layer, slots, dst_dtype=torch.float32, layer_id_override=10
+                )
+                pool.layer_transfer_counter.wait_until.assert_called_once_with(2)
+                expected = source[[0, 1, 2, 1]].float()
+                torch.testing.assert_close(latent, expected[..., :512])
+                torch.testing.assert_close(rope, expected[..., 512:])
+                self.assertTrue(latent.is_contiguous())
+                self.assertTrue(rope.is_contiguous())
+
+    def test_gather_empty_slots(self):
+        layer = SimpleNamespace(layer_id=9)
+        for width in (64, 0):
+            with self.subTest(width=width):
+                pool = self._pool(torch.bfloat16, qk_rope_head_dim=width)
+                latent, rope = pool.get_mla_kv_buffer(
+                    layer, torch.empty(0, dtype=torch.int64)
+                )
+                self.assertEqual(latent.shape, (0, 1, 512))
+                self.assertEqual(latent.dtype, torch.bfloat16)
+                if width:
+                    self.assertEqual(rope.shape, (0, 1, width))
+                else:
+                    self.assertIsNone(rope)
+
+    def test_gather_without_rope_returns_independent_latent_rows(self):
+        pool = self._pool(torch.bfloat16, qk_rope_head_dim=0)
+        pool.kv_buffer[1][131].fill_(7)
+        latent, rope = pool.get_mla_kv_buffer(
+            SimpleNamespace(layer_id=9), torch.tensor([131, 131])
+        )
+        self.assertEqual(latent.shape, (2, 1, 512))
+        self.assertEqual(latent.dtype, torch.bfloat16)
+        self.assertIsNone(rope)
+        latent[0].zero_()
+        self.assertTrue(latent[1].eq(7).all())
+        self.assertTrue(pool.kv_buffer[1][131].eq(7).all())
+
+    def test_plain_writes_reject_encoded_rows(self):
+        for pool in (
+            self._pool(
+                FP8,
+                modelslim_cache_layout=ModelSlimKVCacheLayout(
+                    layout="mla_fp8",
+                    key_head_dim=512,
+                    value_head_dim=64,
+                    local_kv_heads=1,
+                    key_dtype=FP8,
+                    value_dtype=torch.bfloat16,
+                ),
+            ),
+            self._pool(
+                INT8,
+                pool_cls=NPUDSATokenToKVPoolV2,
+                kv_capability=resolve_kv_capability(
+                    kv_cache_dtype=INT8, is_arch35=False, soc_name="test"
+                ),
+            ),
+        ):
+            layer = SimpleNamespace(layer_id=8)
+            slots = torch.tensor([128])
+            error = (
+                AssertionError if pool.dsa_kv_cache_store_fp8 else NotImplementedError
+            )
+            with self.assertRaises(error):
+                pool.set_kv_buffer(layer, slots, torch.zeros(1, 1, 576), None)
+            with self.assertRaisesRegex(NotImplementedError, "C8 and ModelSlim"):
+                pool.set_mla_kv_buffer(layer, slots, torch.zeros(1, 1, 576), None)
+
+    def test_whole_and_split_writes_round_trip_physical_slots(self):
+        layer = SimpleNamespace(layer_id=8)
+        slots = torch.tensor([511, 128, 131], dtype=torch.int32)
+        source = torch.arange(3 * 576, dtype=torch.float32).reshape(3, 1, 576)
+        for pool_cls in (
+            NPUMLATokenToKVPoolV2,
+            NPUDSATokenToKVPoolV2,
+        ):
+            for dtype in (torch.bfloat16, torch.float16):
+                with self.subTest(pool_cls=pool_cls, dtype=dtype):
+                    pool = self._pool(dtype, pool_cls=pool_cls)
+                    pool.set_kv_buffer(layer, slots, source, None)
+                    pool.set_mla_kv_buffer(
+                        layer,
+                        KVWriteLoc(slots, physical=True),
+                        source[..., :512],
+                        source[..., 512:],
+                        layer_id_override=10,
+                    )
+                    expected = torch.zeros_like(pool.kv_buffer[0])
+                    expected[slots] = source.to(dtype)
+                    for layer_id in (8, 10):
+                        self.assertTrue(
+                            torch.equal(pool.get_key_buffer(layer_id), expected)
+                        )
+                        latent, rope = pool.get_mla_kv_buffer(
+                            layer, slots, layer_id_override=layer_id
+                        )
+                        self.assertTrue(
+                            torch.equal(torch.cat((latent, rope), -1), source.to(dtype))
+                        )
+                    self.assertFalse(pool.kv_buffer[1].any())
+
+    def test_dsa_index_pages_match_the_recipe(self):
+        for dtype, mode, width, key_dtype, scale_dtype, page_bytes in (
+            (torch.bfloat16, None, 576, torch.bfloat16, None, 32768),
+            (torch.bfloat16, QUANT_MODE_TOKEN_INT8, 576, INT8, torch.float16, 16640),
+            (INT8, None, 656, INT8, torch.float16, 16640),
+            (FP8, None, 656, FP8, torch.float32, 16896),
+        ):
+            with self.subTest(dtype=dtype, mode=mode):
+                pool = self._pool(
+                    dtype,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    indexer_quant_mode=mode,
+                    kv_capability=resolve_kv_capability(
+                        kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+                    ),
+                    skip_topk_layers=[False, True, False],
+                )
+                self.assertIsInstance(pool.index_key_cache, NPUIndexKeyCache)
+                self.assertIsNone(pool._compress_tail_k)
+                self.assertIsNone(pool._compress_tail_score)
+                self.assertEqual(pool.index_k_store_dtype, key_dtype)
+                self.assertEqual(pool.index_k_scale_dtype, scale_dtype)
+                self.assertEqual(
+                    pool.index_key_bytes_per_token, INDEX_HEAD_DIM * key_dtype.itemsize
+                )
+                self.assertEqual(pool.index_bytes_per_token, page_bytes // 128)
+                self.assertEqual(pool.get_key_buffer(9).shape, (512, 1, width))
+                self.assertEqual(
+                    [tuple(buf.shape) for buf in pool.index_key_cache.buffer],
+                    [(4, page_bytes), (0, page_bytes), (4, page_bytes)],
+                )
+                self.assertEqual(
+                    pool.get_kv_size_bytes(),
+                    3 * 512 * width * dtype.itemsize + 8 * page_bytes,
+                )
+                ptrs, lengths, items = pool.get_state_buf_infos()
+                self.assertEqual(
+                    ptrs, [buffer.data_ptr() for buffer in pool.index_key_cache.buffer]
+                )
+                self.assertEqual(lengths, [4 * page_bytes, 0, 4 * page_bytes])
+                self.assertEqual(items, [page_bytes, 0, page_bytes])
+                pool.layer_transfer_counter = MagicMock()
+                keys, scales = pool.index_key_cache.get_page_views(10)
+                pool.layer_transfer_counter.wait_until.assert_called_once_with(2)
+                pages = pool.index_key_cache.buffer[2]
+                self.assertEqual(keys.shape, (4, 128, 1, 128))
+                self.assertEqual(keys.dtype, key_dtype)
+                self.assertEqual(keys.data_ptr(), pages.data_ptr())
+                self.assertEqual(keys.stride(0) * keys.element_size(), page_bytes)
+                if scale_dtype is None:
+                    self.assertIsNone(scales)
+                else:
+                    self.assertEqual(scales.shape, (4, 128, 1))
+                    self.assertEqual(scales.dtype, scale_dtype)
+                    self.assertEqual(scales.data_ptr(), pages.data_ptr() + 16384)
+                    self.assertEqual(
+                        scales.stride(0) * scales.element_size(), page_bytes
+                    )
+
+    def test_dsa_index_writes_preserve_other_page_bytes(self):
+        loc = torch.tensor([511, 128, 131], dtype=torch.int32)
+        for dtype in (torch.bfloat16, INT8, FP8):
+            with self.subTest(dtype=dtype):
+                pool = self._pool(
+                    dtype,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    kv_capability=resolve_kv_capability(
+                        kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+                    ),
+                )
+                cache = pool.index_key_cache
+                pages = cache.buffer[1].fill_(0xA5)
+                expected = pages.clone()
+                keys = torch.arange(384).reshape(3, 128).to(dtype)
+                scales = None
+                if pool.index_k_scale_dtype is None:
+                    cache.store_key(9, loc, keys)
+                else:
+                    scales = torch.tensor([1, 2, 3], dtype=pool.index_k_scale_dtype)
+                    pool.set_index_k_scale_buffer(9, loc, keys[:, None], scales)
+                for i, (p, u) in enumerate(((3, 127), (1, 0), (1, 3))):
+                    width = 128 * keys.element_size()
+                    expected[p, u * width : (u + 1) * width] = keys[i].view(torch.uint8)
+                    if scales is not None:
+                        start = 16384 + u * scales.element_size()
+                        expected[p, start : start + scales.element_size()] = scales[
+                            i : i + 1
+                        ].view(torch.uint8)
+                self.assertTrue(torch.equal(pages, expected))
+
+    def test_dsa_bad_index_writes_leave_both_fields_untouched(self):
+        cache = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+        ).index_key_cache
+        loc = torch.tensor([128, 131])
+        keys = torch.ones(2, 128, dtype=INT8)
+        scales = torch.ones(2, 1, dtype=torch.float16)
+        with self.assertRaises(ValueError):
+            cache.store_key(8, loc, keys)
+        for k, s in (
+            (keys, None),
+            (keys, scales.float()),
+            (keys, scales[:1]),
+            (keys.float(), scales),
+            (keys.T, scales),
+        ):
+            with self.assertRaises(ValueError):
+                cache.store_quantized(8, loc, k, s)
+        self.assertFalse(cache.buffer[0].any())
+
+    def test_dsa_index_and_tails_share_allocation_mask(self):
+        for skip, pages, rows in ((None, 4, 3), ([True] * 3, 0, 0)):
+            with self.subTest(skip=skip):
+                pool = self._pool(
+                    torch.bfloat16,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    size=1536,
+                    page_size=512,
+                    index_kpool=4,
+                    index_kpool_compress=True,
+                    max_running_requests=2,
+                    skip_topk_layers=skip,
+                    indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+                )
+                self.assertEqual(pool.index_k_scale_dtype, torch.float16)
+                self.assertEqual(
+                    [buf.shape for buf in pool.index_key_cache.buffer],
+                    [(pages, 16640)] * 3,
+                )
+                for layer_id in (8, 9, 10):
+                    for buf in pool.get_compress_tail_buffers(layer_id):
+                        self.assertEqual(buf.shape, (rows, 4, 128))
+
+    def test_dsa_shard_intersects_index_layers_with_ownership(self):
+        for rank, pages in ((0, [13, 0, 0]), (1, [0, 0, 0])):
+            with self.subTest(rank=rank):
+                pool = self._pool(
+                    torch.bfloat16,
+                    pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                    layer_shard_rank=rank,
+                    layer_shard_size=2,
+                    skip_topk_layers=[False, True, True],
+                    size=1536,
+                    page_size=512,
+                    index_kpool=4,
+                    index_kpool_compress=True,
+                    max_running_requests=3,
+                )
+                self.assertEqual(
+                    [b.shape[0] for b in pool.index_key_cache.buffer], pages
+                )
+                _, lengths, items = pool.get_state_buf_infos()
+                self.assertEqual(lengths, [n * 32768 for n in pages])
+                self.assertEqual(items, [32768 if n else 0 for n in pages])
+                for i, count in enumerate(pages):
+                    for tail in pool.get_compress_tail_buffers(8 + i):
+                        self.assertEqual(tail.shape[0], 4 if count else 0)
+                self.assertEqual(pool.kv_buffer[1].shape[0], 2048 if rank == 0 else 0)
+
+    @staticmethod
+    def _kpool_plan(seq_len, extend_len):
+        # Allocator pages [3, 1] expanded to four 128-token blocks each.
+        table = torch.tensor([[12, 13, 14, 15, 4, 5, 6, 7]])
+        cpu = kpool_plan._KPoolCpuPlan()
+        kpool_plan._append_compress_rows(cpu, 4, 1, [extend_len], [seq_len], [2])
+        tensor = torch.tensor
+
+        def cpu_tensor(*args, pin_memory=False, **kwargs):
+            return tensor(*args, **kwargs)
+
+        with patch.object(torch, "tensor", cpu_tensor):
+            return kpool_plan._kpool_plan_to_npu(cpu, table, 4, 128)
+
+    def test_dsa_kpool_uses_resolved_group_rows_and_token_slots(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            size=1536,
+            page_size=512,
+            layer_num=1,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=3,
+        )
+        loc = self._kpool_plan(523, 523).writes.write_loc
+        self.assertEqual(loc.numel(), 130)
+        self.assertEqual(loc[-3:].tolist(), [511, 128, 129])
+        keys = torch.arange(1, 131, dtype=torch.bfloat16)[:, None].expand(-1, 128)
+        pool.index_key_cache.store_key(8, loc, keys)
+        slots = torch.tensor([2044, 2045, 2046, 2047, 512, 513, 514, 515])
+        rows = torch.ones(8, 1, 576, dtype=torch.bfloat16)
+        pool.set_kv_buffer(SimpleNamespace(layer_id=8), slots, rows, None)
+        pages, _ = pool.index_key_cache.get_page_views(8)
+        self.assertTrue(torch.equal(pages[3, :, 0], keys[:128]))
+        self.assertTrue(torch.equal(pages[1, :2, 0], keys[128:]))
+        self.assertFalse(pages[1, 2:].any())
+        self.assertTrue(torch.equal(pool.get_key_buffer(8)[slots], rows))
+
+    def test_dsa_kpool_tails_wrap_by_request_and_skip_shared_topk(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            page_size=512,
+            size=1536,
+            index_kpool=4,
+            index_kpool_compress=True,
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+            max_running_requests=3,
+            tail_extra_slots=2,
+            skip_topk_layers=[False, True, False],
+        )
+        self.assertEqual(pool.index_key_cache.buffer[1].shape[0], 0)
+        for buf in pool.get_compress_tail_buffers(9):
+            self.assertEqual(buf.shape, (0, 6, 128))
+        key = torch.arange(1, 4, dtype=torch.bfloat16)[:, None].expand(-1, 128)
+        plan = self._kpool_plan(523, 523)
+        pool.set_compress_tail_for_request(
+            8,
+            plan.tails.req[0],
+            key,
+            -key,
+            plan.tails.n_write[0].item(),
+            plan.tails.dst_logical_start[0].item(),
+        )
+        tails = pool.get_compress_tail_buffers(8)
+        for buf, values in zip(tails, (key, -key)):
+            self.assertEqual(buf.dtype, torch.bfloat16)
+            self.assertEqual(buf.shape, (4, 6, 128))
+            expected = torch.zeros_like(buf)
+            expected[2, [4, 5, 0]] = values
+            self.assertTrue(torch.equal(buf, expected))
+        # One more token completes the pending group without a new tail.
+        next_plan = self._kpool_plan(524, 1)
+        self.assertEqual(next_plan.writes.n_from_tail.tolist(), [3])
+        self.assertEqual(next_plan.writes.write_loc.tolist(), [130])
+        self.assertTrue(next_plan.tails.is_empty)
+        pooled = torch.full((1, 128), 7, dtype=INT8)
+        scale = torch.tensor([0.5], dtype=torch.float16)
+        pool.set_index_k_scale_buffer(8, next_plan.writes.write_loc, pooled, scale)
+        keys, scales = pool.index_key_cache.get_page_views(8)
+        self.assertTrue(torch.equal(keys[1, 2], pooled))
+        self.assertTrue(torch.equal(scales[1, 2], scale))
+        pool.set_compress_tail_for_request(8, plan.tails.req[0], key, -key, 0, 524)
+        self.assertTrue(torch.equal(tails[0][2, [4, 5, 0]], key))
+
+    def test_dsa_tail_export_accounting_and_release(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            size=1536,
+            page_size=512,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=3,
+            tail_extra_slots=2,
+            skip_topk_layers=[False, True, False],
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+        )
+        ptrs, lengths, items = pool.get_compress_tail_buf_infos()
+        self.assertEqual(
+            ptrs,
+            [b.data_ptr() for b in pool._compress_tail_k + pool._compress_tail_score],
+        )
+        self.assertEqual(items, [1536, 0, 1536] * 2)
+        self.assertEqual(lengths, [6144, 0, 6144] * 2)
+        expected = 3 * 2048 * 576 * 2 + 2 * (4 * 16640 + 12288)
+        self.assertEqual(pool.get_kv_size_bytes(), expected)
+        self.assertEqual(pool.mem_usage * 2**30, expected)
+        storage = [
+            weakref.ref(t)
+            for t in (
+                *pool.kv_buffer,
+                pool.data_ptrs,
+                *pool.index_key_cache.buffer,
+                *pool._compress_tail_k,
+                *pool._compress_tail_score,
+            )
+        ]
+        pool._clear_buffers()
+        self.assertTrue(all(ref() is None for ref in storage))
+        self.assertEqual(pool.mem_usage, 0)
+
+    def test_dsa_offload_reports_only_index_storage(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            enable_sparsity_driven_kv_offload=True,
+        )
+        self.assertEqual(pool.kv_buffer, [])
+        self.assertEqual(
+            [b.shape for b in pool.index_key_cache.buffer], [(4, 32768)] * 3
+        )
+        self.assertEqual(pool.get_kv_size_bytes(), 3 * 4 * 32768)
+
+    def test_dsa_kpool_keeps_global_index_capacity(self):
+        with memory_pool_npu.get_parallel().override(attn_dcp_size=2):
+            for draft, size in ((False, 1536), (True, 3072)):
+                pool = self._pool(
+                    torch.bfloat16,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    size=size,
+                    page_size=1024 if draft else 512,
+                    layer_num=1,
+                    dcp_replicated=draft,
+                    index_kpool=4,
+                    index_kpool_compress=True,
+                    indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+                    max_running_requests=3,
+                )
+                self.assertEqual(pool.kv_buffer[0].shape[0], 4096 if draft else 2048)
+                self.assertEqual(pool.index_buf_size, 3072 if draft else 3072 + 512)
+                self.assertEqual(pool.index_page_size, 128)
+                self.assertEqual(
+                    pool.index_key_cache.buffer[0].shape,
+                    (4, 33280) if draft else (8, 16640),
+                )
+                self.assertEqual(
+                    pool.get_index_k_with_scale_buffer(8).shape, (8, 16640)
+                )
+                slots = torch.tensor([127, 128, 255, 256])
+                keys = torch.arange(512).view(4, 128).to(INT8)
+                scales = torch.arange(1, 5, dtype=torch.float16)
+                pool.index_key_cache.store_quantized(8, slots, keys, scales)
+                key_pages, scale_pages = pool.index_key_cache.get_page_views(8)
+                page, offset = slots // 128, slots % 128
+                torch.testing.assert_close(key_pages[page, offset, 0], keys)
+                torch.testing.assert_close(scale_pages[page, offset, 0], scales)
+
+    def test_dsa_dcp_expands_only_local_index_capacity(self):
+        with memory_pool_npu.get_parallel().override(attn_dcp_size=2):
+            for draft, size, capacity, pages in (
+                (False, 384, None, 8),
+                (True, 768, None, 8),
+                (False, 384, 512, 6),
+                (True, 768, 512, 6),
+            ):
+                with self.subTest(draft=draft, capacity=capacity):
+                    pool = self._pool(
+                        torch.bfloat16,
+                        pool_cls=NPUDSATokenToKVPoolV2,
+                        size=size,
+                        page_size=256 if draft else 128,
+                        dcp_replicated=draft,
+                        layer_num=1,
+                        index_size=capacity,
+                    )
+                    self.assertEqual(
+                        pool.index_key_cache.buffer[0].shape[0],
+                        pages // 2 if draft else pages,
+                    )
+                    self.assertEqual(
+                        pool.get_index_k_with_scale_buffer(8).shape[0], pages
+                    )
+
+    def test_dsa_rejects_invalid_geometry_before_cache_creation(self):
+        with patch.object(
+            NPUDSATokenToKVPoolV2, "_create_index_key_cache"
+        ) as factory:
+            for kwargs in (
+                dict(index_head_dim=64),
+                dict(page_size=0),
+                dict(index_kpool=0),
+                dict(index_kpool=3),
+                dict(index_kpool=4),
+                dict(index_kpool=4, index_kpool_compress=True),
+                dict(
+                    index_kpool=4,
+                    index_kpool_compress=True,
+                    max_running_requests=3,
+                    tail_extra_slots=-1,
+                ),
+                dict(use_fp4_indexer=True),
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    self._pool(
+                        torch.bfloat16, pool_cls=NPUDSATokenToKVPoolV2, **kwargs
+                    )
+            factory.assert_not_called()
+
+    def test_write_without_rope_uses_draft_capacity_and_validates_locations(self):
+        pool = self._pool(
+            torch.float16,
+            size=768,
+            page_size=256,
+            dcp_replicated=True,
+            qk_rope_head_dim=0,
+        )
+        layer = SimpleNamespace(layer_id=9)
+        pool.requires_physical_write_loc = True
+        slots = torch.tensor([1023])
+        latent = torch.ones(1, 512)
+        for setter in (pool.set_kv_buffer, pool.set_mla_kv_buffer):
+            with self.assertRaisesRegex(ValueError, "not marked physical"):
+                setter(layer, KVWriteLoc(slots), latent, None)
+            setter(layer, KVWriteLoc(slots[:0], physical=True), latent[:0], None)
+            with envs.SGLANG_ENABLE_ASYNC_ASSERT.override(True):
+                setter(layer, KVWriteLoc(slots, physical=True), latent, None)
+                for invalid in (-1, 1024):
+                    with self.assertRaisesRegex(RuntimeError, r"buffer \(MLA\)"):
+                        setter(
+                            layer,
+                            KVWriteLoc(torch.tensor([invalid]), physical=True),
+                            latent,
+                            None,
+                        )
+            self.assertTrue(pool.kv_buffer[1][1023].eq(1).all())
+            self.assertFalse(pool.kv_buffer[1][:-1].any())
+            pool.kv_buffer[1].zero_()
+
+    def test_bad_write_inputs_leave_rows_untouched(self):
+        pool = self._pool(torch.bfloat16)
+        layer = SimpleNamespace(layer_id=8)
+        slots = torch.tensor([128, 131])
+        latent = torch.ones(2, 1, 512)
+        with self.assertRaises(RuntimeError):
+            pool.set_kv_buffer(layer, slots, latent, None)
+        with self.assertRaises(RuntimeError):
+            pool.set_mla_kv_buffer(layer, slots, latent, torch.ones(1, 1, 64))
+        self.assertFalse(pool.kv_buffer[0].any())
+        self.assertFalse(pool.kv_buffer[-1].any())
+
+    def test_ascend_scatter_writes_one_combined_row_per_slot(self):
+        layer = SimpleNamespace(layer_id=8)
+        loc = torch.tensor([0, 511])
+        rows = torch.ones(2, 1, 576, dtype=torch.float16)
+        for arch35, impl in ((False, "ascendc"), (True, "auto")):
+            with (
+                self.subTest(arch35=arch35),
+                patch.object(memory_pool_npu, "is_npu_arch35", return_value=arch35),
+                patch.object(memory_pool_npu, "scatter_nd_update_") as scatter,
+            ):
+                pool = self._pool(torch.float16)
+                pool.set_kv_buffer(layer, loc, rows, None)
+                pool.set_mla_kv_buffer(layer, loc, rows[..., :512], rows[..., 512:])
+                self.assertEqual(scatter.call_count, 2)
+                self.assertEqual(
+                    scatter.call_args_list[0].args[2].data_ptr(), rows.data_ptr()
+                )
+                for call in scatter.call_args_list:
+                    dst, indices, updates = call.args
+                    self.assertIs(dst, pool.kv_buffer[0])
+                    self.assertTrue(torch.equal(indices, loc[:, None]))
+                    self.assertTrue(torch.equal(updates, rows))
+                    self.assertEqual(call.kwargs["impl"], impl)
+
+    def test_modelslim_uses_byte_width_before_allocating_draft_rows(self):
+        layout = ModelSlimKVCacheLayout(
+            layout="mla_fp8",
+            key_head_dim=512,
+            value_head_dim=64,
+            local_kv_heads=1,
+            key_dtype=FP8,
+            value_dtype=torch.bfloat16,
+        )
+        pool = self._pool(
+            FP8,
+            size=768,
+            page_size=256,
+            dcp_replicated=True,
+            modelslim_cache_layout=layout,
+        )
+        rows = pool.kv_buffer[0]
+        self.assertEqual(rows.dtype, torch.uint8)
+        self.assertEqual(rows.shape, (1024, 1, 640))
+        self.assertEqual(rows[..., 512:].view(torch.bfloat16).shape[-1], 64)
+        self.assertEqual(pool.get_kv_size_bytes(), 3 * 1024 * 640)
+        (info,) = pool.get_device_pool_infos()
+        info.buffer_info.validate(layer_ids=info.layer_ids)
+        self.assertFalse(info.buffer_info.packed_fp8)
+        self.assertEqual(info.buffer_info.dtype, torch.uint8)
+        self.assertIs(info.buffer_info.buffers[0], rows)
+        self.assertIsNone(info.buffer_info.scales)
+        pool.layer_transfer_counter = MagicMock()
+        key, latent = pool.get_kv_buffer(8)
+        self.assertEqual(
+            pool.layer_transfer_counter.wait_until.call_args_list,
+            [unittest.mock.call(0)] * 2,
+        )
+        rope = key[..., 512:].view(torch.bfloat16)
+        self.assertEqual((latent.dtype, rope.dtype), (FP8, torch.bfloat16))
+        self.assertEqual((latent.stride(0), rope.stride(0)), (640, 320))
+        self.assertEqual(key.shape, (1024, 1, 640))
+        self.assertEqual(latent.shape, (1024, 1, 512))
+        self.assertEqual(latent.data_ptr(), rows.data_ptr())
+        latent[1023].view(torch.uint8).fill_(72)
+        rope[1023].fill_(1)
+        self.assertTrue(rows[1023, :, :512].eq(72).all())
+        self.assertTrue(rows[1023, :, 512:].view(torch.bfloat16).eq(1).all())
+        _, lengths, pages = pool.get_contiguous_buf_infos()
+        self.assertEqual(lengths, [1024 * 640] * 3)
+        self.assertEqual(pages, [256 * 640] * 3)
+
+    def test_modelslim_field_views_follow_layout_dtypes(self):
+        layout = ModelSlimKVCacheLayout(
+            layout="mla_fp8",
+            key_head_dim=512,
+            value_head_dim=64,
+            local_kv_heads=1,
+            key_dtype=torch.float16,
+            value_dtype=torch.float32,
+        )
+        pool = self._pool(layout.key_dtype, modelslim_cache_layout=layout)
+        rows = pool.kv_buffer[0]
+        self.assertEqual(rows.shape, (512, 1, 1280))
+        key = pool.get_key_buffer(8)
+        latent = key[..., :512]
+        rope = key[..., 512:].view(layout.value_dtype)
+        self.assertEqual(latent.shape, (512, 1, 512))
+        self.assertEqual(rope.shape, (512, 1, 64))
+        self.assertEqual(
+            (latent.dtype, rope.dtype), (layout.key_dtype, layout.value_dtype)
+        )
+        self.assertEqual((latent.stride(0), rope.stride(0)), (640, 320))
+        self.assertEqual(pool.get_key_buffer(8).data_ptr(), rows.data_ptr())
+        self.assertEqual(pool.get_value_buffer(8).data_ptr(), rows.data_ptr())
+        latent[131].fill_(2)
+        rope[131].fill_(3)
+        self.assertTrue(rows[131, :, :1024].view(layout.key_dtype).eq(2).all())
+        self.assertTrue(rows[131, :, 1024:].view(layout.value_dtype).eq(3).all())
+        with self.assertRaisesRegex(ValueError, "matching key dtype"):
+            self._pool(torch.bfloat16, modelslim_cache_layout=layout)
+
+    def test_generic_mla_only_packs_fp8_dsa_with_explicit_width(self):
+        for dtype, use_dsa, width, packed in (
+            (INT8, True, 656, False),
+            (torch.bfloat16, True, 656, False),
+            (FP8, True, 656, True),
+            (FP8, False, 656, False),
+            (FP8, True, None, False),
+        ):
+            with self.subTest(dtype=dtype, use_dsa=use_dsa, width=width):
+                pool = self._pool(
+                    dtype,
+                    pool_cls=memory_pool_npu.MLATokenToKVPool,
+                    use_dsa=use_dsa,
+                    override_kv_cache_dim=width,
+                    layer_num=1,
+                )
+                self.assertEqual(pool.dsa_kv_cache_store_fp8, packed)
+                self.assertEqual(pool.kv_buffer[0].shape[-1], 656 if packed else 576)
+
+    def test_npu_dsa_packing_uses_capability_without_platform_detection(self):
+        cap = resolve_kv_capability(
+            kv_cache_dtype=INT8, is_arch35=False, soc_name="test"
+        )
+        with patch("sglang.srt.mem_cache.memory_pool._is_npu", False):
+            pool = self._pool(
+                INT8,
+                pool_cls=NPUDSATokenToKVPoolV2,
+                kv_capability=cap,
+                page_size=64,
+                layer_num=1,
+            )
+        self.assertTrue(pool.dsa_kv_cache_store_fp8)
+        self.assertEqual(pool.kv_buffer[0].shape[-1], 656)
+
+    def test_c8_rejects_unpacked_width(self):
+        for dtype in (FP8, INT8):
+            with self.subTest(dtype=dtype), self.assertRaisesRegex(
+                ValueError, "kv_cache_dim=656"
+            ):
+                self._pool(
+                    dtype,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    kv_cache_dim=576,
+                    kv_capability=resolve_kv_capability(
+                        kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+                    ),
+                )
+
+    def test_c8_exposes_packed_rows_and_latent_value(self):
+        for dtype in (FP8, INT8):
+            cap = resolve_kv_capability(
+                kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+            )
+            for rope_dim, scale_offset in ((64, 640), (0, 512)):
+                with self.subTest(dtype=dtype, rope_dim=rope_dim):
+                    pool = self._pool(
+                        dtype,
+                        pool_cls=NPUDSATokenToKVPoolV2,
+                        kv_capability=cap,
+                        qk_rope_head_dim=rope_dim,
+                        kv_cache_dim=656 if rope_dim else None,
+                    )
+                    self.assertTrue(pool.dsa_kv_cache_store_fp8)
+                    pool.layer_transfer_counter = MagicMock()
+                    key, value = pool.get_kv_buffer(9)
+                    self.assertEqual(
+                        pool.layer_transfer_counter.wait_until.call_args_list,
+                        [unittest.mock.call(1)] * 2,
+                    )
+                    self.assertIs(key, pool.kv_buffer[1])
+                    self.assertEqual(key.dtype, dtype)
+                    self.assertIs(pool.get_key_buffer(9), key)
+                    self.assertEqual(value.shape, (512, 1, 512))
+                    self.assertEqual(value.dtype, dtype)
+                    self.assertEqual(value.data_ptr(), key.data_ptr())
+                    scales = torch.arange(1, 5, dtype=torch.float32)
+                    key[131, 0, -16:].view(torch.float32).copy_(scales)
+                    raw = key.view(torch.uint8).flatten()
+                    width = scale_offset + 16
+                    start = 131 * width + scale_offset
+                    self.assertTrue(
+                        torch.equal(raw[start : start + 16], scales.view(torch.uint8))
+                    )
+                    ptrs, lengths, pages = pool.get_contiguous_buf_infos()
+                    self.assertEqual(ptrs, pool.data_ptrs.tolist())
+                    self.assertEqual(lengths, [512 * width] * 3)
+                    self.assertEqual(pages, [128 * width] * 3)
+                    index_bytes = sum(b.nbytes for b in pool.index_key_cache.buffer)
+                    expected_bytes = sum(lengths) + index_bytes
+                    self.assertEqual(pool.get_kv_size_bytes(), expected_bytes)
+                    self.assertEqual(pool.mem_usage * 2**30, expected_bytes)
+
+    def test_shard_allocation_and_release_use_only_owned_layers(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+            layer_shard_rank=1,
+            layer_shard_size=2,
+        )
+        self.assertEqual([b.shape[0] for b in pool.kv_buffer], [0, 0, 512])
+        self.assertEqual([b.shape[0] for b in pool.index_key_cache.buffer], [0, 0, 4])
+        self.assertEqual(pool.kv_buffer[2].dtype, torch.bfloat16)
+        expected_bytes = 589824 + 4 * 32768
+        self.assertEqual(pool.mem_usage * 2**30, expected_bytes)
+        self.assertEqual(pool.get_kv_size_bytes(), expected_bytes)
+        storage = [
+            weakref.ref(t)
+            for t in (*pool.kv_buffer, pool.data_ptrs, *pool.index_key_cache.buffer)
+        ]
+        pool._clear_buffers()
+        self.assertTrue(all(ref() is None for ref in storage))
+        self.assertEqual(pool.mem_usage, 0)
+
+    def test_dcp_draft_keeps_global_rows_for_every_layer(self):
+        parallel = SimpleNamespace(attn_dcp_size=2, dcp_enabled=True)
+        with (
+            patch.object(memory_pool_npu, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.mem_cache.memory_pool.get_parallel", return_value=parallel
+            ),
+        ):
+            for skip, expected in (
+                (None, [1024] * 3),
+                ([False, True, False], [1024, 0, 1024]),
+            ):
+                with self.subTest(skip_kv_layers=skip):
+                    draft = self._pool(
+                        torch.bfloat16,
+                        pool_cls=NPUDSATokenToKVPoolV2,
+                        size=768,
+                        page_size=256,
+                        dcp_replicated=True,
+                        skip_kv_layers=skip,
+                    )
+                    self.assertFalse(draft.rows_are_dcp_collapsed)
+                    self.assertEqual(
+                        [buf.shape[0] for buf in draft.kv_buffer], expected
+                    )
+
+    def test_shard_allocates_all_owned_main_rows(self):
+        target = self._pool(
+            torch.bfloat16,
+            pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+            layer_shard_rank=0,
+            layer_shard_size=2,
+        )
+        self.assertEqual([buf.shape[0] for buf in target.kv_buffer], [512, 512, 0])
+        ptrs, lengths, page_bytes = target.get_contiguous_buf_infos()
+        self.assertEqual(
+            ptrs, [target.get_key_buffer(i).data_ptr() for i in (8, 9)] + [0]
+        )
+        self.assertEqual(target.data_ptrs.tolist(), ptrs)
+        self.assertEqual(lengths, [512 * 576 * 2] * 2 + [0])
+        self.assertEqual(page_bytes, [128 * 576 * 2] * 2 + [0])
+        key, value = target.get_kv_buffer(10)
+        self.assertEqual(key.shape, (0, 1, 576))
+        self.assertEqual(value.shape, (0, 1, 512))
+
+    def test_empty_stage_and_rank_without_owned_layers(self):
+        for count in (0, 3):
+            with self.subTest(count=count):
+                pool = self._pool(
+                    torch.bfloat16,
+                    pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                    layer_num=count,
+                    layer_shard_rank=3,
+                    layer_shard_size=4,
+                )
+                self.assertEqual(pool.get_kv_size_bytes(), 0)
+                self.assertEqual(pool.data_ptrs.tolist(), [0] * count)
+                self.assertEqual(pool.get_contiguous_buf_infos(), ([0] * count,) * 3)
+                (info,) = pool.get_device_pool_infos()
+                self.assertEqual(info.layer_ids, ())
+                self.assertEqual(info.buffer_info.buffers, ())
+                self.assertEqual(info.buffer_info.data_ptrs.numel(), 0)
+
+    def test_c8_main_rows_use_default_allocator(self):
+        for dtype, arch35 in ((FP8, True), (INT8, False)):
+            cap = resolve_kv_capability(
+                kv_cache_dtype=dtype, is_arch35=arch35, soc_name="test"
+            )
+            with (
+                self.subTest(dtype=dtype),
+                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(None),
+                patch.object(torch.cuda, "use_mem_pool") as cuda_pool,
+            ):
+                pool = self._pool(
+                    dtype,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    kv_capability=cap,
+                    modelslim_cache_layout=(
+                        SimpleNamespace(bytes_per_token=640) if dtype == FP8 else None
+                    ),
+                )
+                self.assertFalse(pool.enable_custom_mem_pool)
+                self.assertIsNone(pool.custom_mem_pool)
+                cuda_pool.assert_not_called()
+                index_page_bytes = 16896 if dtype == FP8 else 16640
+                self.assertEqual(
+                    pool.get_kv_size_bytes(), 3 * (512 * 656 + 4 * index_page_bytes)
+                )
+                for buf, ptr in zip(pool.kv_buffer, pool.data_ptrs.tolist()):
+                    self.assertEqual(buf.shape, (512, 1, 656))
+                    self.assertEqual(buf.dtype, dtype)
+                    self.assertTrue(buf.is_contiguous())
+                    self.assertEqual(ptr, buf.data_ptr())
+                key, value = pool.get_kv_buffer(8)
+                self.assertIs(key, pool.kv_buffer[0])
+                self.assertIs(pool.get_key_buffer(8), key)
+                self.assertEqual(value.shape, (512, 1, 512))
+                self.assertEqual(value.dtype, dtype)
+
+    def test_dense_mla_rejects_sparse_offload(self):
+        with self.assertRaisesRegex(ValueError, "requires a DSA index cache"):
+            self._pool(torch.bfloat16, enable_sparsity_driven_kv_offload=True)
+
+    def test_layer_shard_rejects_offload_before_allocation(self):
+        with self.assertRaisesRegex(ValueError, "incompatible with sparse KV offload"):
+            self._pool(
+                torch.bfloat16,
+                pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                layer_shard_rank=0,
+                layer_shard_size=2,
+                enable_sparsity_driven_kv_offload=True,
+            )
+
+    def test_packed_int8_rejects_sparse_offload(self):
+        with self.assertRaisesRegex(ValueError, "unpacked DSA main KV"):
+            self._pool(
+                INT8,
+                pool_cls=NPUDSATokenToKVPoolV2,
+                kv_capability=resolve_kv_capability(
+                    kv_cache_dtype=INT8, is_arch35=False, soc_name="test"
+                ),
+                enable_sparsity_driven_kv_offload=True,
+            )
+
+    def test_offload_owns_main_rows_and_pointer_table(self):
+        with patch.object(
+            memory_pool_npu.MLATokenToKVPool, "_allocate_main_kv"
+        ) as allocate:
+            pool = self._pool(
+                torch.bfloat16,
+                pool_cls=NPUDSATokenToKVPoolV2,
+                enable_sparsity_driven_kv_offload=True,
+            )
+            allocate.assert_not_called()
+        self.assertEqual(pool.kv_buffer, [])
+        self.assertIsNone(pool.data_ptrs)
+        self.assertEqual(pool.get_kv_size_bytes(), 3 * 4 * 32768)
+        self.assertEqual(pool.get_contiguous_buf_infos(), ([], [], []))
+
+
 class TestNpuMlaPoolLayout(CustomTestCase):
+    def test_c8_width_includes_scales_with_or_without_rope(self):
+        for dtype, arch35 in ((FP8, True), (INT8, False)):
+            for rope_dim, width in ((64, 656), (0, 528)):
+                with self.subTest(dtype=dtype, rope_dim=rope_dim):
+                    pool = _build_pool(
+                        dtype,
+                        arch35=arch35,
+                        qk_rope_head_dim=rope_dim,
+                        kv_cache_dim=None,
+                    )
+                    self.assertEqual(pool.k_buffer[0, 0, 0].nbytes, width)
+        with self.assertRaisesRegex(ValueError, "kv_cache_dim=656"):
+            _build_pool(INT8, arch35=False, kv_cache_dim=576)
+
     def assertLayerIdsAlign(self, pool, expected, expected_state):
         ptrs, _, item_lens = pool.get_contiguous_buf_infos()
         layer_ids = pool.get_kv_layer_ids()

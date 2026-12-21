@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
 import torch
 
+from sglang.kernels.ops.quantization.dsa_quant_k_cache import fp8_ds_mla_row_width
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.kv_capability import (
@@ -12,8 +13,10 @@ from sglang.srt.hardware_backend.npu.kv_capability import (
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.dcp.layout import localize_dcp_indices
+from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     MHATokenToKOnlyPool,
     MHATokenToKVPool,
     MiniMaxSparseKVPool,
@@ -775,6 +778,318 @@ class NPUMiniMaxSparseKVPool(MiniMaxSparseKVPool):
         else:
             item_lens = [pool.get_key_buffer(i)[0].nbytes for i in range(n)]
         return data_ptrs, data_lens, item_lens
+
+
+class NPUMainKVMixin:
+    """Layerwise Ascend MLA rows with one combined latent and RoPE buffer."""
+
+    # Ascend callers supply physical slots, including for DCP target and draft.
+    write_loc_is_dcp_resolved = True
+    rows_are_dcp_collapsed = False
+
+    def __init__(
+        self,
+        *args,
+        modelslim_cache_layout=None,
+        kv_capability: PackedQuantKvCapability | None = None,
+        enable_sparsity_driven_kv_offload: bool = False,
+        **kwargs,
+    ):
+        self.kv_capability = kv_capability
+        if enable_sparsity_driven_kv_offload and not isinstance(self, DSATokenToKVPool):
+            raise ValueError("Sparse KV offload requires a DSA index cache")
+        self.enable_sparsity_driven_kv_offload = enable_sparsity_driven_kv_offload
+        self.modelslim_cache_layout = modelslim_cache_layout
+        self._use_scatter_hp = not is_npu_arch35()
+        super().__init__(*args, **kwargs)
+
+    def _create_buffers(self):
+        if self.dsa_kv_cache_store_fp8:
+            # Ascend operators consume the packed record in its native dtype.
+            self.store_dtype = self.dtype
+        elif self.modelslim_cache_layout is not None:
+            layout = self.modelslim_cache_layout
+            width = layout.bytes_per_token
+            latent_bytes = layout.key_head_dim * layout.key_dtype.itemsize
+            if (
+                self.dtype != layout.key_dtype
+                or layout.local_kv_heads != 1
+                or layout.key_head_dim != self.kv_lora_rank
+                or layout.value_head_dim != self.qk_rope_head_dim
+                or latent_bytes % layout.value_dtype.itemsize
+                or width % layout.key_dtype.itemsize
+            ):
+                raise ValueError(
+                    "ModelSlim MLA requires matching key dtype, single-head "
+                    "dimensions and aligned latent/RoPE fields"
+                )
+            self.store_dtype = torch.uint8
+            self.kv_cache_dim = width
+        super()._create_buffers()
+
+    def _clear_buffers(self):
+        super()._clear_buffers()
+        self.data_ptrs = None
+        self.mem_usage = 0
+
+    @property
+    def _has_encoded_rows(self) -> bool:
+        return self.dsa_kv_cache_store_fp8 or self.modelslim_cache_layout is not None
+
+    def _require_plain_rows(self):
+        if self._has_encoded_rows:
+            raise NotImplementedError(
+                "C8 and ModelSlim MLA rows require encoding or decoding"
+            )
+
+    def _scatter_kv_rows(self, dst_buffer, loc, cache_k):
+        self._require_plain_rows()
+        self._scatter_mla_rows(dst_buffer, loc, cache_k, None)
+
+    def _write_mla_kv_buffer(self, dst_buffer, loc, cache_k_nope, cache_k_rope):
+        # Ascend uses rank-local slots and has its own packed cache encoding.
+        self._require_plain_rows()
+        cache_k_nope = cache_k_nope.to(self.dtype)
+        if cache_k_rope is not None:
+            cache_k_rope = cache_k_rope.to(self.dtype)
+        if self.store_dtype != self.dtype:
+            cache_k_nope = cache_k_nope.view(self.store_dtype)
+            if cache_k_rope is not None:
+                cache_k_rope = cache_k_rope.view(self.store_dtype)
+        self._scatter_mla_rows(dst_buffer, loc, cache_k_nope, cache_k_rope)
+
+    def _scatter_mla_rows(self, dst_buffer, loc, cache_k_nope, cache_k_rope):
+        """Scatter one complete row per slot directly into the layer allocation."""
+        n = loc.numel()
+        if n == 0:
+            return
+        rows = cache_k_nope.reshape(n, 1, cache_k_nope.shape[-1])
+        if cache_k_rope is not None and cache_k_rope.numel() > 0:
+            rope = cache_k_rope.reshape(n, 1, cache_k_rope.shape[-1])
+            rows = torch.cat((rows, rope), dim=-1)
+        self._scatter_cache(dst_buffer, loc.reshape(n, 1), rows)
+
+    def _scatter_cache(self, cache, indices, updates):
+        impl = "ascendc" if self._use_scatter_hp else "auto"
+        scatter_nd_update_(cache, indices, updates, impl=impl)
+
+
+class NPUMLATokenToKVPoolV2(NPUMainKVMixin, MLATokenToKVPool):
+    """Layerwise Ascend MLA pool without an indexer."""
+
+
+class NPUIndexKeyCache(IndexKeyCache):
+    """One uint8 row per index page."""
+
+    def get_page_views(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Borrow both fields from the same ready local or broadcast pages."""
+        return self._page_views(self.get_buffer(layer_id))
+
+    def _page_views(self, pages: torch.Tensor):
+        pool = self.pool
+        n, size = pages.shape[0], pool.index_page_size
+        key_bytes = size * pool.index_key_bytes_per_token
+        keys = pages[:, :key_bytes].view(pool.index_k_store_dtype)
+        scales = None
+        if pool.index_k_scale_dtype is not None:
+            scales = pages[:, key_bytes:].view(pool.index_k_scale_dtype)
+            scales = scales.view(n, size, 1)
+        return keys.view(n, size, 1, pool.index_head_dim), scales
+
+    def store_key(
+        self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
+    ) -> None:
+        if self.pool.index_k_scale_dtype is not None:
+            raise ValueError("Quantized index keys require a scale")
+        self._store(layer_id, loc, index_k, None)
+
+    def store_quantized(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        index_k_scale: torch.Tensor,
+    ) -> None:
+        dtype = self.pool.index_k_scale_dtype
+        if dtype is None:
+            raise ValueError("Key-only index pages have no scale")
+        n = loc.numel()
+        if (
+            index_k_scale is None
+            or index_k_scale.dtype != dtype
+            or index_k_scale.shape not in ((n,), (n, 1))
+        ):
+            raise ValueError(f"Expected one {dtype} scale per index key")
+        self._store(layer_id, loc, index_k, index_k_scale)
+
+    def _store(self, layer_id, loc, index_k, index_k_scale):
+        """loc contains global slots or the completed groups' writes.write_loc."""
+        pool = self.pool
+        n, dim = loc.numel(), pool.index_head_dim
+        if loc.ndim != 1 or loc.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Index locations must be a 1D int32 or int64 tensor")
+        if index_k.dtype != pool.index_k_store_dtype or index_k.shape not in (
+            (n, dim),
+            (n, 1, dim),
+        ):
+            raise ValueError(
+                f"Expected {n} {pool.index_k_store_dtype} keys of width {dim}"
+            )
+        if n == 0:
+            return
+
+        pages = self._kernel_view(self.buffer[layer_id - pool.start_layer])
+        if index_k.device != pages.device or (
+            index_k_scale is not None and index_k_scale.device != pages.device
+        ):
+            raise ValueError("Index keys and scales must be on the cache device")
+        keys, scales = self._page_views(pages)
+        size = pool.index_page_size
+        maybe_detect_oob(loc, 0, pages.shape[0] * size, "NPU DSA index write")
+        page, offset = loc // size, loc % size
+        # FP8 index_put is not available on all devices. Preserve the encoded bits.
+        if index_k.dtype == torch.float8_e4m3fn:
+            keys = keys.view(torch.uint8)
+            index_k = index_k.view(torch.uint8)
+        keys[page, offset] = index_k.view(n, 1, dim)
+        if scales is not None:
+            scales[page, offset] = index_k_scale.view(n, 1)
+
+
+class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
+    """Layerwise Ascend DSA pool with a single paged index cache."""
+
+    def __init__(
+        self,
+        size: int,
+        page_size: int,
+        kv_lora_rank: int,
+        dtype: torch.dtype,
+        qk_rope_head_dim: int,
+        layer_num: int,
+        device: str,
+        index_head_dim: int,
+        enable_memory_saver: bool,
+        kv_cache_dim: int | None = None,
+        *,
+        index_size: int | None = None,
+        index_kpool: int = 1,
+        index_kpool_compress: bool = False,
+        tail_extra_slots: int = 0,
+        max_running_requests: int | None = None,
+        indexer_quant_mode: int | None = None,
+        use_fp4_indexer: bool = False,
+        use_combined_kv_buffer: bool = False,  # Legacy builder flag. Rows are always combined.
+        dcp_replicated: bool = False,
+        kv_capability: PackedQuantKvCapability | None = None,
+        **kwargs,
+    ):
+        if use_fp4_indexer:
+            raise ValueError("FP4 indexer KV cache is not supported on NPU.")
+        if index_head_dim != 128:
+            raise ValueError("NPU DSA requires index_head_dim=128")
+        if index_kpool < 1 or page_size % index_kpool:
+            raise ValueError("index_kpool must be positive and divide page_size")
+        if index_kpool > 1:
+            if not index_kpool_compress:
+                raise ValueError("NPU KPool requires index_kpool_compress=True")
+            if max_running_requests is None or max_running_requests < 1:
+                raise ValueError("NPU KPool requires positive max_running_requests")
+            if tail_extra_slots < 0:
+                raise ValueError("NPU KPool requires non-negative tail_extra_slots")
+
+        cap = kv_capability or resolve_npu_kv_capability(dtype)
+        if cap.kv_cache_dtype != dtype:
+            raise ValueError("DSA KV capability and cache dtype disagree")
+        if cap.indexer_quant and indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
+            raise ValueError("INT8 indexer requires a non-FP8 main KV cache")
+        if not cap.supported:
+            raise ValueError(cap.unsupported_reason)
+
+        if cap.main_kv_packed:
+            if kv_lora_rank % DSA_KV_QUANT_BLOCK_SIZE:
+                raise ValueError("C8 requires whole latent quantization blocks")
+            # Ascend places the scales last but uses the same row width as FP8 DSA.
+            packed_dim = fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
+            if kv_cache_dim is not None and kv_cache_dim != packed_dim:
+                raise ValueError(
+                    f"Packed DSA requires kv_cache_dim={packed_dim}, got {kv_cache_dim}"
+                )
+            kv_cache_dim = packed_dim
+
+        if indexer_quant_mode == QUANT_MODE_TOKEN_INT8 or (
+            indexer_quant_mode is None and dtype == torch.int8
+        ):
+            self.index_k_store_dtype = torch.int8
+            self.index_k_scale_dtype = torch.float16
+        else:
+            self.index_k_store_dtype = cap.indexer_kv_dtype
+            self.index_k_scale_dtype = cap.indexer_scale_dtype
+
+        # Replicated pools use a widened logical page, as on GPU. Explicit
+        # target capacities still need the rest of the global padding page.
+        if index_size is not None and not dcp_replicated:
+            index_size += (get_parallel().attn_dcp_size - 1) * page_size
+        super().__init__(
+            size=size,
+            page_size=page_size,
+            kv_lora_rank=kv_lora_rank,
+            dtype=dtype,
+            qk_rope_head_dim=qk_rope_head_dim,
+            layer_num=layer_num,
+            device=device,
+            index_head_dim=index_head_dim,
+            enable_memory_saver=enable_memory_saver,
+            kv_cache_dim=kv_cache_dim,
+            index_buf_size=index_size,
+            index_kpool=index_kpool,
+            index_kpool_compress=index_kpool_compress,
+            tail_extra_slots=tail_extra_slots,
+            max_running_requests=max_running_requests,
+            dcp_replicated=dcp_replicated,
+            kv_capability=cap,
+            **kwargs,
+        )
+
+    def _is_dsa_kv_packed(self, override_kv_cache_dim: int | None) -> bool:
+        # The constructor already resolved the packed width for both FP8 and INT8.
+        return self.kv_capability.main_kv_packed
+
+    def _allocate_main_kv(self):
+        if self.enable_sparsity_driven_kv_offload:
+            if self.dsa_kv_cache_store_fp8:
+                raise ValueError("Sparse KV offload requires unpacked DSA main KV")
+            self.kv_buffer = []
+            self.data_ptrs = None
+            return
+        super()._allocate_main_kv()
+
+    def get_contiguous_buf_infos(self):
+        if self.enable_sparsity_driven_kv_offload:
+            return [], [], []
+        return super().get_contiguous_buf_infos()
+
+    @property
+    def index_key_bytes_per_token(self) -> int:
+        return self.index_head_dim * self.index_k_store_dtype.itemsize
+
+    def index_bytes_per_token_for(
+        self, index_head_dim: int, use_fp4_indexer: bool = False
+    ) -> int:
+        scale = self.index_k_scale_dtype
+        return index_head_dim * self.index_k_store_dtype.itemsize + (
+            scale.itemsize if scale is not None else 0
+        )
+
+    def _create_index_key_cache(self) -> NPUIndexKeyCache:
+        return NPUIndexKeyCache(self, self.index_buf_size)
+
+    def get_kv_size_bytes(self):
+        size = super().get_kv_size_bytes()
+        if self.kpool_use_compress:
+            size += get_tensor_size_bytes(self._compress_tail_k)
+            size += get_tensor_size_bytes(self._compress_tail_score)
+        return size
 
 
 class NPUMLATokenToKVPool(MLATokenToKVPool):

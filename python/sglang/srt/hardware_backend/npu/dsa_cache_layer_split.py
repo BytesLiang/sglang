@@ -22,6 +22,8 @@ from sglang.srt.hardware_backend.npu.layer_split_mixin import (
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import (
     NPUDSATokenToKVPool,
+    NPUDSATokenToKVPoolV2,
+    NPUIndexKeyCache,
     NPUMLATokenToKVPool,
 )
 from sglang.srt.mem_cache.memory_pool import unwrap_write_loc
@@ -37,6 +39,48 @@ logger = logging.getLogger(__name__)
 
 KIND_KV = "kv"
 KIND_INDEX = "index"
+
+
+class _LayerSplitNPUIndexKeyCache(NPUIndexKeyCache):
+    def _num_pages(self, index_buf_size: int) -> int:
+        # Both allocation and state export receive a capacity in index rows.
+        return super()._num_pages(index_buf_size * self.pool.index_kpool)
+
+    def _layer_num_pages(self, layer_idx: int, num_pages: int) -> int:
+        return num_pages if self.pool._should_allocate_index_layer(layer_idx) else 0
+
+
+class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2):
+    """Layerwise DSA main rows and index pages owned by this CP rank."""
+
+    def __init__(self, *args, layer_shard_rank: int, layer_shard_size: int, **kwargs):
+        if not 0 <= layer_shard_rank < layer_shard_size:
+            raise ValueError("Invalid NPU layer shard rank")
+        if kwargs.get("enable_sparsity_driven_kv_offload"):
+            raise ValueError("Layer sharding is incompatible with sparse KV offload")
+        self._init_layer_split(layer_shard_rank, layer_shard_size)
+        super().__init__(*args, **kwargs)
+        self.layer_shard_start = self.start_layer + self._owned_local_layer_range()[0]
+
+    def layer_buffer_rows(self, layer_index: int) -> int:
+        if not self._is_local_layer_owned(layer_index):
+            return 0
+        return super().layer_buffer_rows(layer_index)
+
+    def get_contiguous_buf_infos(self):
+        ptrs, lens, item_lens = super().get_contiguous_buf_infos()
+        item_lens = [
+            item_len if length else 0 for length, item_len in zip(lens, item_lens)
+        ]
+        return ptrs, lens, item_lens
+
+    def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
+        if not self._is_local_layer_owned(local_layer_idx):
+            return False
+        return super()._should_allocate_index_layer(local_layer_idx)
+
+    def _create_index_key_cache(self) -> NPUIndexKeyCache:
+        return _LayerSplitNPUIndexKeyCache(self, self.index_buf_size)
 
 
 class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):

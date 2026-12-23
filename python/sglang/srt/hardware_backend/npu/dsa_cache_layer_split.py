@@ -41,17 +41,33 @@ KIND_KV = "kv"
 KIND_INDEX = "index"
 
 
-class _LayerSplitNPUIndexKeyCache(NPUIndexKeyCache):
-    def _num_pages(self, index_buf_size: int) -> int:
-        # Both allocation and state export receive a capacity in index rows.
-        return super()._num_pages(index_buf_size * self.pool.index_kpool)
+class LayerSplitNPUIndexKeyCache(NPUIndexKeyCache):
+    """Broadcast whole byte pages so keys and scales have the same lifetime."""
 
-    def _layer_num_pages(self, layer_idx: int, num_pages: int) -> int:
-        return num_pages if self.pool._should_allocate_index_layer(layer_idx) else 0
+    def __init__(self, pool: LayerSplitNPUDSATokenToKVPoolV2, index_buf_size: int):
+        super().__init__(pool, index_buf_size)
+        remote_index_buffer = pool._allocate_remote_buffer(
+            pool.skip_topk_layers,
+            self._buffer_shape(self._num_pages(index_buf_size)),
+            pool.index_k_with_scale_buffer_dtype,
+        )
+        pool._register_split_kind(KIND_INDEX, remote_index_buffer)
+
+    def get_buffer(self, layer_id: int) -> torch.Tensor:
+        pages = self.pool._read_split_buffer(
+            KIND_INDEX, layer_id, self.pool.layer_transfer_counter
+        )
+        return self._kernel_view(pages)
+
+    def get_local_buffer(self, layer_id: int) -> torch.Tensor:
+        # Both scatter and in-place kernel writes borrow through this door.
+        # Even ranks without local pages must invalidate their old copy.
+        self.pool.invalidate_index_layer(layer_id)
+        return super().get_local_buffer(layer_id)
 
 
 class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2):
-    """Layerwise DSA main rows and index pages owned by this CP rank."""
+    """Owner-local writes and paired CP reads of combined rows and index pages."""
 
     def __init__(self, *args, layer_shard_rank: int, layer_shard_size: int, **kwargs):
         if not 0 <= layer_shard_rank < layer_shard_size:
@@ -67,20 +83,230 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
             return 0
         return super().layer_buffer_rows(layer_index)
 
-    def get_contiguous_buf_infos(self):
-        ptrs, lens, item_lens = super().get_contiguous_buf_infos()
-        item_lens = [
-            item_len if length else 0 for length, item_len in zip(lens, item_lens)
-        ]
-        return ptrs, lens, item_lens
+    def _create_buffers(self):
+        # Resolve the NPU row layout before sizing the remote layer.
+        super()._create_buffers()
+        remote_kv_buffer = self._allocate_remote_buffer(
+            self.skip_kv_layers,
+            (self.size + self.page_size, 1, self.kv_cache_dim),
+            self.store_dtype,
+        )
+        self._register_split_kind(KIND_KV, remote_kv_buffer)
+
+    def _allocate_remote_buffer(
+        self, skipped: List[bool], shape: Tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[torch.Tensor]:
+        if all(
+            skip or self._is_local_layer_owned(i)
+            for i, skip in enumerate(skipped)
+        ):
+            return None
+        with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            return torch.empty(shape, dtype=dtype, device=self.device)
+
+    @property
+    def remote_kv_buffer(self) -> Optional[torch.Tensor]:
+        """Combined KV rows shared by all remote layers."""
+        return self._split_scratch(KIND_KV)
+
+    @property
+    def remote_index_buffer(self) -> Optional[torch.Tensor]:
+        """Index pages containing keys and optional scales for one remote layer."""
+        return self._split_scratch(KIND_INDEX)
 
     def _should_allocate_index_layer(self, local_layer_idx: int) -> bool:
         if not self._is_local_layer_owned(local_layer_idx):
             return False
         return super()._should_allocate_index_layer(local_layer_idx)
 
-    def _create_index_key_cache(self) -> NPUIndexKeyCache:
-        return _LayerSplitNPUIndexKeyCache(self, self.index_buf_size)
+    def _create_index_key_cache(self) -> LayerSplitNPUIndexKeyCache:
+        return LayerSplitNPUIndexKeyCache(self, self.index_buf_size)
+
+    def get_kv_size_bytes(self):
+        return super().get_kv_size_bytes() + sum(
+            st.scratch.nbytes
+            for st in self._ls_states.values()
+            if st.scratch is not None
+        )
+
+    def _local_layer_idx(self, layer_id: int) -> int:
+        i = layer_id - self.start_layer
+        if not 0 <= i < self.layer_num:
+            raise IndexError(f"Layer {layer_id} is outside this pool")
+        return i
+
+    def _local_buffer(self, kind: str, layer_id: int) -> torch.Tensor:
+        i = self._local_layer_idx(layer_id)
+        return self.kv_buffer[i] if kind == KIND_KV else self.index_key_cache.buffer[i]
+
+    def _split_broadcast_units(self, kind, layer_id, index):
+        # Transfer the encoded storage verbatim, including packed FP8 records.
+        if self._is_layer_owned(layer_id):
+            src = self._local_buffer(kind, layer_id)
+            return [(src.view(torch.uint8), None)]
+        return [(None, self._split_scratch(kind).view(torch.uint8))]
+
+    def _skipped(self, kind: str, layer_id: int) -> bool:
+        i = self._local_layer_idx(layer_id)
+        return self.skip_kv_layers[i] if kind == KIND_KV else self.skip_topk_layers[i]
+
+    def _read_split_buffer(self, kind, layer_id, counter=None):
+        if self._skipped(kind, layer_id):
+            return self._local_buffer(kind, layer_id)
+        # All ranks enter the same collective, including the source.
+        self._ensure_remote_kind(kind, layer_id, layer_transfer_counter=counter)
+        if self._is_layer_owned(layer_id):
+            return self._local_buffer(kind, layer_id)
+        return self.remote_kv_buffer if kind == KIND_KV else self.remote_index_buffer
+
+    def _read_buffer(self, layer_id: int) -> torch.Tensor:
+        # The public MLA getters already wait for layer_transfer_counter.
+        rows = self._read_split_buffer(KIND_KV, layer_id)
+        if self._backed_view_rows is None:
+            return rows
+        return rows[: self._backed_view_rows]
+
+    def get_kv_buffer_shape(self) -> Tuple[torch.Size, torch.Size]:
+        # Shape probes can run on a single rank. Reading a layer here would
+        # launch a collective and could evict an unrelated prefetch.
+        rows = 0 if all(self.skip_kv_layers) else self.size + self.page_size
+        if self._backed_view_rows is not None:
+            rows = min(rows, self._backed_view_rows)
+
+        def view_shape(width):
+            # The MLA getters slice storage columns before viewing as self.dtype.
+            columns = width * self.store_dtype.itemsize // self.dtype.itemsize
+            return torch.Size((rows, 1, columns))
+
+        return view_shape(self.kv_cache_dim), view_shape(self.kv_lora_rank)
+
+    def _prefetch_layer(self, kind, layer_id, counter=None, transfer_idx=None):
+        if self._skipped(kind, layer_id):
+            return
+        st = self._split_state(kind)
+        if st.remote_layer_id == layer_id or st.pending_remote_layer_id == layer_id:
+            return
+        # One scratch per kind. A new kick immediately evicts the previous
+        # layer, including when the subsequent read goes back to that layer.
+        self._finalize_pending_kind(kind, set_remote_layer_id=False)
+        st.remote_layer_id = None
+        self._prefetch_kind(
+            kind,
+            layer_id,
+            layer_transfer_counter=(
+                self.layer_transfer_counter if counter is None else counter
+            ),
+            layer_transfer_idx=(
+                layer_id - self.start_layer if transfer_idx is None else transfer_idx
+            ),
+        )
+
+    def prefetch_kv_buffer(
+        self,
+        layer_id: int,
+        layer_transfer_counter=None,
+        layer_transfer_idx: Optional[int] = None,
+        used_bound: Optional[int] = None,
+    ) -> None:
+        # A prefix alone cannot serve a full read without patching the new rows.
+        self._prefetch_layer(
+            KIND_KV, layer_id, layer_transfer_counter, layer_transfer_idx
+        )
+
+    def prefetch_index_k_buffer(
+        self, layer_id: int, used_bound: Optional[int] = None
+    ) -> None:
+        self._prefetch_layer(KIND_INDEX, layer_id)
+
+    def _invalidate_layer(self, kind, layer_id):
+        if self._split_state(kind).pending_remote_layer_id == layer_id:
+            self._finalize_pending_kind(kind, set_remote_layer_id=False)
+        self._invalidate_kind_cache(kind, layer_id)
+
+    def invalidate_index_layer(self, layer_id: int) -> None:
+        self._invalidate_layer(KIND_INDEX, layer_id)
+
+    def _can_write_kv(self, layer_id):
+        self._invalidate_layer(KIND_KV, layer_id)
+        return self._local_buffer(KIND_KV, layer_id).shape[0] != 0
+
+    def set_kv_buffer(
+        self,
+        layer,
+        loc_info,
+        cache_k,
+        cache_v,
+        layer_id_override=None,
+        *,
+        cp_gathered_full=False,
+        cp_gathered_chunk=False,
+    ):
+        # Gathered writes use the same owner-only path. The next read will
+        # broadcast fresh data even if the prefix was prefetched before set.
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
+        if self._can_write_kv(layer_id):
+            super().set_kv_buffer(layer, loc_info, cache_k, cache_v, layer_id)
+
+    def set_mla_kv_buffer(
+        self, layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=None
+    ):
+        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
+        if self._can_write_kv(layer_id):
+            super().set_mla_kv_buffer(
+                layer, loc_info, cache_k_nope, cache_k_rope, layer_id
+            )
+
+    def _drain_broadcasts(self):
+        for kind, st in self._ls_states.items():
+            self._finalize_pending_kind(kind, set_remote_layer_id=False)
+            st.remote_layer_id = None
+
+    def move_kv_cache(self, tgt_loc, src_loc):
+        if tgt_loc.numel():
+            self._drain_broadcasts()
+        super().move_kv_cache(tgt_loc, src_loc)
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        self._drain_broadcasts()
+        super().load_cpu_copy(kv_cache_cpu, indices, mamba_indices, req_pool_index)
+
+    def _clear_buffers(self):
+        self._drain_broadcasts()
+        self._ls_states.clear()
+        super()._clear_buffers()
+
+    # PD offsets start at layer_shard_start. Preserve skipped entries within
+    # the shard and slice the two tail halves independently.
+    def get_contiguous_buf_infos(self):
+        start, end = self._owned_local_layer_range()
+        return tuple(items[start:end] for items in super().get_contiguous_buf_infos())
+
+    def get_state_buf_infos(self):
+        start, end = self._owned_local_layer_range()
+        return tuple(items[start:end] for items in super().get_state_buf_infos())
+
+    def get_compress_tail_buf_infos(self):
+        start, end = self._owned_local_layer_range()
+        return tuple(
+            items[start:end] + items[self.layer_num + start : self.layer_num + end]
+            for items in super().get_compress_tail_buf_infos()
+        )
+
+    def get_kv_layer_ids(self):
+        start, end = self._owned_local_layer_range()
+        return list(range(self.start_layer + start, self.start_layer + end))
+
+    def get_state_layer_ids(self):
+        start, end = self._owned_local_layer_range()
+        return list(self.model_layer_ids[start:end])
+
+    def get_kv_transfer_layer_span(self, num_entries: int) -> int:
+        start, end = self._owned_local_layer_range()
+        if num_entries != end - start:
+            raise ValueError("Expected one KV transfer entry per owned layer")
+        return num_entries
 
 
 class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):

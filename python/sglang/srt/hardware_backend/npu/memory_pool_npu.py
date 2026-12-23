@@ -832,30 +832,56 @@ class NPUMainKVMixin:
         self.data_ptrs = None
         self.mem_usage = 0
 
-    @property
-    def _has_encoded_rows(self) -> bool:
-        return self.dsa_kv_cache_store_fp8 or self.modelslim_cache_layout is not None
-
-    def _require_plain_rows(self):
-        if self._has_encoded_rows:
-            raise NotImplementedError(
-                "C8 and ModelSlim MLA rows require encoding or decoding"
-            )
-
     def _scatter_kv_rows(self, dst_buffer, loc, cache_k):
-        self._require_plain_rows()
+        # The parent whole-row setter already cast cache_k to a single dtype.
+        if self.modelslim_cache_layout is not None:
+            raise NotImplementedError("ModelSlim MLA requires set_mla_kv_buffer")
         self._scatter_mla_rows(dst_buffer, loc, cache_k, None)
 
+    def set_mla_kv_buffer(
+        self, layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=None
+    ):
+        if cache_k_rope is None:
+            if self.qk_rope_head_dim and cache_k_nope.numel():
+                raise ValueError("set_mla_kv_buffer requires a separate RoPE tensor")
+            cache_k_rope = cache_k_nope[..., :0]
+
+        if not self.dsa_kv_cache_store_fp8 and cache_k_nope.numel():
+            scheme = getattr(layer, "scheme", None)
+            if scheme is not None:
+                cache_k_nope, cache_k_rope, _ = scheme.quantize_cache(
+                    cache_k_nope, cache_k_rope
+                )
+        super().set_mla_kv_buffer(
+            layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override
+        )
+
     def _write_mla_kv_buffer(self, dst_buffer, loc, cache_k_nope, cache_k_rope):
-        # Ascend uses rank-local slots and has its own packed cache encoding.
-        self._require_plain_rows()
+        if loc.numel() == 0:
+            return
+
+        if self.dsa_kv_cache_store_fp8:
+            packed = pack_dsa_quant_kv_cache(
+                cache_k_nope,
+                cache_k_rope,
+                kv_lora_rank=self.kv_lora_rank,
+                qk_rope_head_dim=self.qk_rope_head_dim,
+                quant_block_size=self.quant_block_size,
+                dtype=self.dtype,
+            )
+            self._scatter_mla_rows(dst_buffer, loc, packed, None)
+            return
+
+        layout = self.modelslim_cache_layout
         cache_k_nope = cache_k_nope.to(self.dtype)
-        if cache_k_rope is not None:
-            cache_k_rope = cache_k_rope.to(self.dtype)
-        if self.store_dtype != self.dtype:
+        cache_k_rope = cache_k_rope.to(
+            layout.value_dtype if layout is not None else self.dtype
+        )
+
+        # Concatenate ModelSlim fields as bytes to preserve FP8 and BF16 bits.
+        if layout is not None or self.store_dtype != self.dtype:
             cache_k_nope = cache_k_nope.view(self.store_dtype)
-            if cache_k_rope is not None:
-                cache_k_rope = cache_k_rope.view(self.store_dtype)
+            cache_k_rope = cache_k_rope.view(self.store_dtype)
         self._scatter_mla_rows(dst_buffer, loc, cache_k_nope, cache_k_rope)
 
     def _scatter_mla_rows(self, dst_buffer, loc, cache_k_nope, cache_k_rope):

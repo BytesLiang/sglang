@@ -221,6 +221,9 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 rope.copy_(rows[..., latent_width:])
 
         def scatter_rows(cache, indices, updates, *, impl):
+            if cache.dtype == FP8:
+                # CPU index_copy_ has no FP8 kernel.
+                cache, updates = cache.view(torch.uint8), updates.view(torch.uint8)
             cache.index_copy_(0, indices.flatten().long(), updates)
 
         self.enterContext(
@@ -329,36 +332,87 @@ class TestLayerwiseMlaPool(CustomTestCase):
         self.assertTrue(latent[1].eq(7).all())
         self.assertTrue(pool.kv_buffer[1][131].eq(7).all())
 
-    def test_plain_writes_reject_encoded_rows(self):
-        for pool in (
-            self._pool(
-                FP8,
-                modelslim_cache_layout=ModelSlimKVCacheLayout(
-                    layout="mla_fp8",
-                    key_head_dim=512,
-                    value_head_dim=64,
-                    local_kv_heads=1,
-                    key_dtype=FP8,
-                    value_dtype=torch.bfloat16,
-                ),
-            ),
-            self._pool(
-                INT8,
-                pool_cls=NPUDSATokenToKVPoolV2,
-                kv_capability=resolve_kv_capability(
-                    kv_cache_dtype=INT8, is_arch35=False, soc_name="test"
-                ),
-            ),
-        ):
-            layer = SimpleNamespace(layer_id=8)
-            slots = torch.tensor([128])
-            error = (
-                AssertionError if pool.dsa_kv_cache_store_fp8 else NotImplementedError
-            )
-            with self.assertRaises(error):
-                pool.set_kv_buffer(layer, slots, torch.zeros(1, 1, 576), None)
-            with self.assertRaisesRegex(NotImplementedError, "C8 and ModelSlim"):
-                pool.set_mla_kv_buffer(layer, slots, torch.zeros(1, 1, 576), None)
+    def _check_encoded_mla_write(self, pool, layer, source, expected):
+        slots = torch.tensor([511, 128], dtype=torch.int32)
+        loc = KVWriteLoc(slots, physical=True)
+        pool.requires_physical_write_loc = True
+        latent, rope = source.split([512, 64], -1)
+        pool.set_mla_kv_buffer(
+            layer, KVWriteLoc(slots[:0], physical=True), latent[:0], rope[:0]
+        )
+        pool.set_mla_kv_buffer(layer, loc, latent, rope, layer_id_override=10)
+        rows = pool.kv_buffer[2].view(torch.uint8)
+        torch.testing.assert_close(rows[slots], expected)
+        self.assertFalse(pool.kv_buffer[0].view(torch.uint8).any())
+
+        # The whole-row setter cannot encode a mixed-dtype or packed record.
+        error = AssertionError if pool.dsa_kv_cache_store_fp8 else NotImplementedError
+        with self.assertRaises(error):
+            pool.set_kv_buffer(layer, loc, source, None)
+        with self.assertRaisesRegex(ValueError, "separate RoPE"):
+            pool.set_mla_kv_buffer(layer, loc, source, None)
+        self.assertFalse(pool.kv_buffer[0].view(torch.uint8).any())
+
+    def test_c8_writes_place_tile_scales_after_bf16_rope(self):
+        source = torch.arange(2 * 576).reshape(2, 1, 576).remainder(13).float()
+        scales = torch.arange(1, 9, dtype=torch.float32)
+
+        def quantize(blocks, *, dst_type):
+            self.assertEqual(blocks.shape, (8, 128))
+            return (blocks + 1).to(dst_type), scales
+
+        for dtype in (INT8, FP8):
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(memory_pool_npu, "dynamic_quant", quantize, create=True),
+            ):
+                pool = self._pool(
+                    dtype,
+                    pool_cls=NPUDSATokenToKVPoolV2,
+                    kv_capability=resolve_kv_capability(
+                        kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+                    ),
+                )
+                expected = torch.empty(2, 1, PACKED_KV_CACHE_DIM, dtype=torch.uint8)
+                expected[..., :512].view(dtype).copy_(source[..., :512] + 1)
+                expected[..., 512:640].view(torch.bfloat16).copy_(source[..., 512:])
+                expected[..., 640:].view(torch.float32).copy_(scales.view(2, 1, 4))
+                self._check_encoded_mla_write(
+                    pool, SimpleNamespace(layer_id=8), source, expected
+                )
+
+    def test_modelslim_writes_use_layer_scale_and_preserve_bf16_rope(self):
+        layout = ModelSlimKVCacheLayout(
+            layout="mla_fp8",
+            key_head_dim=512,
+            value_head_dim=64,
+            local_kv_heads=1,
+            key_dtype=FP8,
+            value_dtype=torch.bfloat16,
+        )
+        pool = self._pool(FP8, modelslim_cache_layout=layout)
+        source = torch.arange(2 * 576).reshape(2, 1, 576).float() / 128
+        scheme = SimpleNamespace(
+            quantize_cache=lambda k, v: ((k * 2).to(FP8), v.bfloat16(), None)
+        )
+        expected = torch.empty(2, 1, 640, dtype=torch.uint8)
+        expected[..., :512].view(FP8).copy_(source[..., :512] * 2)
+        expected[..., 512:].view(torch.bfloat16).copy_(source[..., 512:])
+        self._check_encoded_mla_write(
+            pool, SimpleNamespace(layer_id=8, scheme=scheme), source, expected
+        )
+        # Without a scheme, cast each field to its storage dtype without scaling.
+        expected[..., :512].view(FP8).copy_(source[..., :512])
+        self._check_encoded_mla_write(
+            pool, SimpleNamespace(layer_id=8, scheme=None), source, expected
+        )
+        pool.set_mla_kv_buffer(
+            SimpleNamespace(layer_id=8),
+            KVWriteLoc(torch.tensor([128, 129]), physical=True),
+            source[..., :512].to(FP8),
+            source[..., 512:].bfloat16(),
+        )
+        torch.testing.assert_close(pool.kv_buffer[0][128:130], expected)
 
     def test_whole_and_split_writes_round_trip_physical_slots(self):
         layer = SimpleNamespace(layer_id=8)
@@ -371,7 +425,8 @@ class TestLayerwiseMlaPool(CustomTestCase):
             for dtype in (torch.bfloat16, torch.float16):
                 with self.subTest(pool_cls=pool_cls, dtype=dtype):
                     pool = self._pool(dtype, pool_cls=pool_cls)
-                    pool.set_kv_buffer(layer, slots, source, None)
+                    # The MLA whole-row contract ignores the generic V argument.
+                    pool.set_kv_buffer(layer, slots, source, source[..., :512])
                     pool.set_mla_kv_buffer(
                         layer,
                         KVWriteLoc(slots, physical=True),

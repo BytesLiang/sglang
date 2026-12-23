@@ -1121,8 +1121,8 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
             self.index_k_store_dtype = cap.indexer_kv_dtype
             self.index_k_scale_dtype = cap.indexer_scale_dtype
 
-        # Replicated pools use a widened logical page, as on GPU. Explicit
-        # target capacities still need the rest of the global padding page.
+        # index_size counts uncompressed tokens, including for LayerSplit.
+        # Explicit targets need the rest of the global padding page.
         if index_size is not None and not dcp_replicated:
             index_size += (get_parallel().attn_dcp_size - 1) * page_size
         super().__init__(
@@ -1202,6 +1202,13 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
         self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
     ) -> None:
         self.index_key_cache.store_key(layer_id, loc, index_k)
+
+    def get_kv_layer_ids(self):
+        # HybridLinear translates the child's compact layer numbers itself.
+        return list(range(self.start_layer, self.start_layer + self.layer_num))
+
+    def get_state_layer_ids(self):
+        return list(self.model_layer_ids)
 
     def _snapshot_fields(self, indices, req_pool_index):
         """Pair each local field with its positions in request order."""

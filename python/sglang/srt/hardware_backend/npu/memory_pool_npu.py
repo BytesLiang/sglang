@@ -905,20 +905,36 @@ class NPUMLATokenToKVPoolV2(NPUMainKVMixin, MLATokenToKVPool):
 
 
 class NPUIndexKeyCache(IndexKeyCache):
-    """One uint8 row per index page."""
+    """One uint8 row per logical page, with page_size // index_kpool keys."""
+
+    def _layer_num_pages(self, layer_idx: int, num_pages: int) -> int:
+        # Index pages and request tails share the same ownership and TopK mask.
+        return num_pages if self.pool._should_allocate_index_layer(layer_idx) else 0
+
+    def get_local_buffer(self, layer_id: int) -> torch.Tensor:
+        if not 0 <= layer_id - self.pool.start_layer < len(self.buffer):
+            raise IndexError(f"Index layer {layer_id} is outside this pool")
+        return super().get_local_buffer(layer_id)
+
+    def get_local_page_views(
+        self, layer_id: int
+    ) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+        """Borrow writable pages, or return None for a skipped or non-owned layer."""
+        pages = self.get_local_buffer(layer_id)
+        return self._page_views(pages) if pages.shape[0] else None
 
     def get_page_views(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Borrow both fields from the same ready local or broadcast pages."""
         return self._page_views(self.get_buffer(layer_id))
 
-    def _page_views(self, pages: torch.Tensor):
+    def _page_views(self, buffer: torch.Tensor):
         pool = self.pool
-        n, size = pages.shape[0], pool.index_page_size
+        n, size = buffer.shape[0], pool.index_page_size
         key_bytes = size * pool.index_key_bytes_per_token
-        keys = pages[:, :key_bytes].view(pool.index_k_store_dtype)
+        keys = buffer[:, :key_bytes].view(pool.index_k_store_dtype)
         scales = None
         if pool.index_k_scale_dtype is not None:
-            scales = pages[:, key_bytes:].view(pool.index_k_scale_dtype)
+            scales = buffer[:, key_bytes:].view(pool.index_k_scale_dtype)
             scales = scales.view(n, size, 1)
         return keys.view(n, size, 1, pool.index_head_dim), scales
 
@@ -961,25 +977,57 @@ class NPUIndexKeyCache(IndexKeyCache):
             raise ValueError(
                 f"Expected {n} {pool.index_k_store_dtype} keys of width {dim}"
             )
-        if n == 0:
+        # Even an empty write must invalidate a layer-sharded peer's cached
+        # pages so that all ranks participate in the next owner broadcast.
+        pages = self.get_local_buffer(layer_id)
+        if n == 0 or not pages.shape[0]:
             return
-
-        pages = self._kernel_view(self.buffer[layer_id - pool.start_layer])
-        if index_k.device != pages.device or (
-            index_k_scale is not None and index_k_scale.device != pages.device
+        if (
+            loc.device != pages.device
+            or index_k.device != pages.device
+            or (index_k_scale is not None and index_k_scale.device != pages.device)
         ):
-            raise ValueError("Index keys and scales must be on the cache device")
-        keys, scales = self._page_views(pages)
+            raise ValueError(
+                "Index locations, keys and scales must be on the cache device"
+            )
         size = pool.index_page_size
         maybe_detect_oob(loc, 0, pages.shape[0] * size, "NPU DSA index write")
-        page, offset = loc // size, loc % size
-        # FP8 index_put is not available on all devices. Preserve the encoded bits.
+        key_loc = loc
+        if index_k_scale is not None:
+            page = loc // size
+            key_bytes = pool.index_key_bytes_per_token
+            # Flattening across pages is safe only when the scale region
+            # occupies a whole number of key rows.
+            scale_rows, remainder = divmod(
+                size * index_k_scale.element_size(), key_bytes
+            )
+            if remainder:
+                keys, scales = self._page_views(pages)
+                offset = loc % size
+                keys.view(torch.uint8)[page, offset] = index_k.view(torch.uint8).view(
+                    n, 1, dim
+                )
+                scales[page, offset] = index_k_scale.view(n, 1)
+                return
+            key_loc = loc + page * scale_rows
+            scale_loc = loc + (page + 1) * (
+                size * key_bytes // index_k_scale.element_size()
+            )
+
+        # Scatter the encoded FP8 bits through a byte view.
         if index_k.dtype == torch.float8_e4m3fn:
-            keys = keys.view(torch.uint8)
             index_k = index_k.view(torch.uint8)
-        keys[page, offset] = index_k.view(n, 1, dim)
-        if scales is not None:
-            scales[page, offset] = index_k_scale.view(n, 1)
+        pool._scatter_cache(
+            pages.view(index_k.dtype).view(-1, 1, dim),
+            key_loc.view(-1, 1),
+            index_k.view(n, 1, dim),
+        )
+        if index_k_scale is not None:
+            pool._scatter_cache(
+                pages.view(index_k_scale.dtype).view(-1, 1),
+                scale_loc.view(-1, 1),
+                index_k_scale.view(n, 1),
+            )
 
 
 class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
@@ -1014,9 +1062,15 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
             raise ValueError("FP4 indexer KV cache is not supported on NPU.")
         if index_head_dim != 128:
             raise ValueError("NPU DSA requires index_head_dim=128")
+        if page_size < 1:
+            raise ValueError("NPU DSA requires a positive page_size")
         if index_kpool < 1 or page_size % index_kpool:
             raise ValueError("index_kpool must be positive and divide page_size")
         if index_kpool > 1:
+            if index_size is not None and (index_size < 0 or index_size % page_size):
+                raise ValueError(
+                    "KPool index_size must be a non-negative multiple of page_size"
+                )
             if not index_kpool_compress:
                 raise ValueError("NPU KPool requires index_kpool_compress=True")
             if max_running_requests is None or max_running_requests < 1:
@@ -1077,6 +1131,25 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
             **kwargs,
         )
 
+        # Even ranks without local index pages may run the query transform.
+        self.indexer_hadamard_128 = None
+        if self.indexer_quant and not all(self.skip_topk_layers):
+            from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+                create_npu_hadamard_128,
+            )
+
+            self.indexer_hadamard_128 = create_npu_hadamard_128(
+                self.index_head_dim, self.device
+            )
+
+    @property
+    def indexer_quant(self) -> bool:
+        return self.index_k_scale_dtype is not None
+
+    @property
+    def indexer_kv_store_int8(self) -> bool:
+        return self.index_k_store_dtype == torch.int8
+
     def _is_dsa_kv_packed(self, override_kv_cache_dim: int | None) -> bool:
         # The constructor already resolved the packed width for both FP8 and INT8.
         return self.kv_capability.main_kv_packed
@@ -1109,6 +1182,17 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
 
     def _create_index_key_cache(self) -> NPUIndexKeyCache:
         return NPUIndexKeyCache(self, self.index_buf_size)
+
+    def set_index_k_buffer(
+        self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
+    ) -> None:
+        self.index_key_cache.store_key(layer_id, loc, index_k)
+
+    def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        # The parent moves main KV before the index cache checks group boundaries.
+        if self.kpool_use_compress and tgt_loc.numel():
+            raise ValueError("Moving pooled index keys requires regrouping tokens")
+        super().move_kv_cache(tgt_loc, src_loc)
 
     def get_kv_size_bytes(self):
         size = super().get_kv_size_bytes()

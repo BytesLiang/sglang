@@ -470,6 +470,11 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 self.assertIsNone(pool._compress_tail_score)
                 self.assertEqual(pool.index_k_store_dtype, key_dtype)
                 self.assertEqual(pool.index_k_scale_dtype, scale_dtype)
+                self.assertEqual(pool.indexer_quant, key_dtype in (INT8, FP8))
+                self.assertEqual(pool.indexer_kv_store_int8, key_dtype == INT8)
+                self.assertEqual(
+                    pool.indexer_hadamard_128 is not None, pool.indexer_quant
+                )
                 self.assertEqual(
                     pool.index_key_bytes_per_token, INDEX_HEAD_DIM * key_dtype.itemsize
                 )
@@ -524,7 +529,7 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 keys = torch.arange(384).reshape(3, 128).to(dtype)
                 scales = None
                 if pool.index_k_scale_dtype is None:
-                    cache.store_key(9, loc, keys)
+                    pool.set_index_k_buffer(9, loc, keys)
                 else:
                     scales = torch.tensor([1, 2, 3], dtype=pool.index_k_scale_dtype)
                     pool.set_index_k_scale_buffer(9, loc, keys[:, None], scales)
@@ -582,6 +587,32 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 for layer_id in (8, 9, 10):
                     for buf in pool.get_compress_tail_buffers(layer_id):
                         self.assertEqual(buf.shape, (rows, 4, 128))
+
+    def test_dsa_hadamard_on_rank_without_local_index_pages(self):
+        # Rank 0 owns the first layer, but rank 1 also transforms its queries.
+        for skip_first in (False, True):
+            with self.subTest(skip_first=skip_first):
+                pool = self._pool(
+                    torch.bfloat16,
+                    pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                    layer_shard_rank=1,
+                    layer_shard_size=2,
+                    skip_topk_layers=[skip_first, True, True],
+                    indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+                )
+                self.assertFalse(any(b.numel() for b in pool.index_key_cache.buffer))
+                h = pool.indexer_hadamard_128
+                if skip_first:
+                    self.assertIsNone(h)
+                    continue
+                self.assertEqual(h.shape, (INDEX_HEAD_DIM, INDEX_HEAD_DIM))
+                self.assertEqual(h.dtype, torch.bfloat16)
+                self.assertEqual(h.device, pool.index_key_cache.buffer[0].device)
+                # Applying the same rotation to Q and K preserves their dot product.
+                h = h.float()
+                torch.testing.assert_close(
+                    h @ h.T, torch.eye(INDEX_HEAD_DIM), atol=1e-3, rtol=0
+                )
 
     def test_dsa_shard_intersects_index_layers_with_ownership(self):
         for rank, pages in ((0, [13, 0, 0]), (1, [0, 0, 0])):
@@ -647,6 +678,44 @@ class TestLayerwiseMlaPool(CustomTestCase):
         self.assertTrue(torch.equal(pages[1, :2, 0], keys[128:]))
         self.assertFalse(pages[1, 2:].any())
         self.assertTrue(torch.equal(pool.get_key_buffer(8)[slots], rows))
+
+    def test_dsa_kpool_short_index_pages_preserve_adjacent_scales(self):
+        # 32 INT8 keys have 64 bytes of scales, only half a key row.
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            page_size=128,
+            index_kpool=4,
+            index_kpool_compress=True,
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+            max_running_requests=1,
+        )
+        keys, scales = pool.index_key_cache.get_page_views(8)
+        loc = torch.tensor([31, 32, 64])
+        values = torch.arange(384).reshape(3, 128).to(INT8)
+        descales = torch.tensor([1, 2, 3], dtype=torch.float16)
+        pool.set_index_k_scale_buffer(8, loc, values, descales)
+        expected_keys = torch.zeros_like(keys)
+        expected_scales = torch.zeros_like(scales)
+        expected_keys[[0, 1, 2], [31, 0, 0], 0] = values
+        expected_scales[[0, 1, 2], [31, 0, 0], 0] = descales
+        self.assertTrue(torch.equal(keys, expected_keys))
+        self.assertTrue(torch.equal(scales, expected_scales))
+
+    def test_dsa_kpool_rejects_token_move_before_modifying_main_kv(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            size=1536,
+            page_size=512,
+            index_kpool=4,
+            index_kpool_compress=True,
+            max_running_requests=1,
+        )
+        pool.get_key_buffer(8)[512].fill_(1)
+        with self.assertRaisesRegex(ValueError, "regrouping"):
+            pool.move_kv_cache(torch.tensor([1024]), torch.tensor([512]))
+        self.assertFalse(pool.get_key_buffer(8)[1024].any())
 
     def test_dsa_kpool_tails_wrap_by_request_and_skip_shared_topk(self):
         pool = self._pool(
@@ -819,6 +888,12 @@ class TestLayerwiseMlaPool(CustomTestCase):
                     index_kpool=4,
                     index_kpool_compress=True,
                     max_running_requests=3,
+                    index_size=384 + 1,
+                ),
+                dict(
+                    index_kpool=4,
+                    index_kpool_compress=True,
+                    max_running_requests=3,
                     tail_extra_slots=-1,
                 ),
                 dict(use_fp4_indexer=True),
@@ -828,6 +903,79 @@ class TestLayerwiseMlaPool(CustomTestCase):
                         torch.bfloat16, pool_cls=NPUDSATokenToKVPoolV2, **kwargs
                     )
             factory.assert_not_called()
+
+    def test_dsa_kpool_local_views_write_through_across_pages(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            size=1536,
+            page_size=512,
+            index_kpool=4,
+            index_kpool_compress=True,
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+            max_running_requests=3,
+        )
+        cache = pool.index_key_cache
+        # A read may resolve to a broadcast copy. Writes must stay owner-local.
+        remote = torch.zeros_like(cache.buffer[2])
+        pool.layer_transfer_counter = MagicMock()
+        with patch.object(cache, "get_buffer", return_value=remote):
+            keys, scales = cache.get_local_page_views(10)
+            pool.layer_transfer_counter.wait_until.assert_called_once_with(2)
+            keys[0, 127].fill_(7)
+            keys[1, 0].fill_(8)
+            scales[0, 127].fill_(0.5)
+            scales[1, 0].fill_(0.25)
+            read_keys, read_scales = cache.get_page_views(10)
+            self.assertFalse(read_keys.any())
+            self.assertFalse(read_scales.any())
+        expected = torch.tensor([7, 8], dtype=INT8)[:, None].expand(2, 128)
+        descales = torch.tensor([0.5, 0.25], dtype=torch.float16)
+        loc = torch.tensor([127, 128])
+        cache.store_quantized(8, loc, expected, descales)
+        self.assertTrue(torch.equal(cache.buffer[2], cache.buffer[0]))
+        # A negative local index would silently overwrite layer 10.
+        with self.assertRaises(IndexError):
+            cache.store_quantized(7, loc, -expected, descales)
+        self.assertTrue(torch.equal(cache.buffer[2], cache.buffer[0]))
+
+    def test_dsa_kpool_tail_writes_wrap_and_preserve_other_request_rows(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            size=1536,
+            page_size=512,
+            index_kpool=4,
+            index_kpool_compress=True,
+            tail_extra_slots=2,
+            max_running_requests=3,
+            skip_topk_layers=[False, True, False],
+        )
+        # The unfinished group spans columns 4, 5, 0 of the six-slot ring.
+        rings = pool.get_compress_tail_buffers(8)
+        for buf in rings:
+            buf[2, 1:3].fill_(98)
+        key = torch.arange(1, 4, dtype=torch.bfloat16)[:, None].expand(-1, 128)
+        for length, chunk in ((522, key[:2]), (523, key[2:])):
+            tail = self._kpool_plan(length, len(chunk)).tails
+            pool.set_compress_tail_for_request(
+                8,
+                tail.req[0],
+                chunk,
+                -chunk,
+                len(chunk),
+                tail.dst_logical_start[0].item(),
+            )
+        for buf, expected in zip(rings, (key, -key)):
+            self.assertTrue(torch.equal(buf[2, [4, 5, 0]], expected))
+            self.assertTrue(buf[2, 1:3].eq(98).all())
+        for buf in rings:
+            buf[2].zero_()
+        pool.set_compress_tail_for_request(8, 2, key[2:], -key[2:], 1, 0)
+        pool.set_compress_tail_for_request(8, 1, key, -key, 3, 520)
+        for buf, expected in zip(rings, (key, -key)):
+            self.assertTrue(torch.equal(buf[1, [4, 5, 0]], expected))
+            self.assertTrue(torch.equal(buf[2, :1], expected[2:]))
 
     def test_write_without_rope_uses_draft_capacity_and_validates_locations(self):
         pool = self._pool(

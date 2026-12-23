@@ -24,6 +24,65 @@ register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 class TestNPUSparseKVPoolConfigurator(CustomTestCase):
+    def test_npu_kpool_budget_charges_request_tails_once(self):
+        from sglang.srt.model_executor import pool_configurator as pc
+
+        mr = _make_model_runner(self, num_layers=3, use_mla_backend=True, page_size=512)
+        _configure_dsa_model(mr)
+        hf = mr.model_config.hf_config
+        hf.index_kpool = 4
+        hf.index_kpool_compress = True
+        hf.indexer_types = ["full", "shared", "full"]
+        mr.kv_cache_dtype = torch.bfloat16
+        mr.server_args = SimpleNamespace(
+            enable_hisparse=False, indexer_kv_cache_dtype="int8"
+        )
+        mr.resolve_max_num_reqs.side_effect = lambda tokens: min(3, tokens // 512)
+        mr._req_pool_rows.side_effect = lambda requests: requests
+        mr._req_pool_pre_alloc_size.return_value = 2
+        with (
+            mock_cpu_env(),
+            get_parallel().override(attn_dcp_size=2),
+            patch.object(pc, "_is_npu", True),
+            patch.object(pc, "dsa_shards_index_k", return_value=False),
+            patch.object(pc, "max_speculative_num_draft_tokens", return_value=2),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator._should_elide_dsa_index_k",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",
+                return_value=576,
+            ),
+        ):
+            cfg = pc.DefaultPoolConfigurator(mr)
+            # Two active INT8+FP16 layers, replicated twice under DCP.
+            cell = 3 * 576 * 2 + 2 * 33 * 2
+            self.assertEqual(cfg._cell_size, cell)
+            # No DCP multiplier for the two BF16 tails. Include PD preallocation,
+            # request table row zero and the extra tail row.
+            for pages in (2, 3):
+                tokens = pages * 512
+                tails = (pages + 2 + 1 + 1) * 2 * 2 * 6 * 128 * 2
+                budget = tokens * cell + tails
+                for delta, expected in ((0, tokens), (-1, tokens - 512)):
+                    config = cfg.calculate_pool_sizes(budget + delta, 512)
+                    self.assertEqual(config.max_total_num_tokens, expected)
+
+            with patch(
+                "sglang.srt.layers.cp.utils.get_glm_dsa_cp_layer_shard_info",
+                return_value=(0, 2),
+            ):
+                # One local layer per rank and one remote scratch buffer.
+                # Split capacity counts index rows. Legacy pools keep all active tails.
+                self.assertEqual(
+                    cfg._compute_dsa_indexer_cell_size(kvc=mr, num_layers=3),
+                    2 * 130,
+                )
+                self.assertEqual(
+                    cfg._npu_kpool_tail_bytes_per_request(), 2 * 2 * 6 * 128 * 2
+                )
+
     def test_npu_bf16_dsa_indexer_sizes_match_target_owners_and_draft_layers(self):
         from sglang.srt.model_executor import pool_configurator
 

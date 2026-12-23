@@ -163,6 +163,29 @@ class TestMlaKvCacheDim(CustomTestCase):
         self.assertEqual(self._dim(torch.float8_e5m2), 576)
         self.assertEqual(self._dim(torch.bfloat16), 576)
 
+    def test_packed_dsa_budget_takes_precedence_over_modelslim(self):
+        kvc = SimpleNamespace(
+            model_config=self.model_config,
+            modelslim_cache_layout=SimpleNamespace(bytes_per_token=640),
+            kv_cache_dtype=FP8,
+            use_mla_backend=True,
+            server_args=SimpleNamespace(enable_hisparse=False),
+            is_draft_worker=True,
+            kv_shard_size=1,
+        )
+        configurator = object.__new__(DefaultPoolConfigurator)
+        with (
+            get_context().override_server_args(enable_hisparse=False),
+            patch.object(pool_configurator, "_is_npu", True),
+            patch.object(pool_configurator, "is_deepseek_dsa", return_value=True),
+            patch.object(pool_configurator, "get_dsa_index_head_dim", return_value=128),
+            patch.object(pool_configurator, "get_dsa_index_kpool", return_value=1),
+        ):
+            self.assertEqual(
+                configurator._compute_cell_size(kvc, num_layers=3, dcp_size=1),
+                3 * (656 + 132),
+            )
+
 
 def _build_pool(
     dtype,

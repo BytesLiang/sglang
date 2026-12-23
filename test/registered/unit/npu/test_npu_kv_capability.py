@@ -1212,6 +1212,56 @@ class TestLayerwiseMlaPool(CustomTestCase):
                     self.assertEqual(pool.get_kv_size_bytes(), expected_bytes)
                     self.assertEqual(pool.mem_usage * 2**30, expected_bytes)
 
+    def test_dsa_shard_restore_remaps_complete_groups_and_request_row(self):
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+            layer_shard_rank=1,
+            layer_shard_size=2,
+            size=1536,
+            page_size=512,
+            index_kpool=4,
+            index_kpool_compress=True,
+            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+            max_running_requests=3,
+            tail_extra_slots=2,
+        )
+        pool.cpu_offloading_chunk_size = 17
+        src = torch.cat((torch.arange(1536, 2048), torch.arange(512, 523)))
+        dst = torch.arange(512, 1035)
+        main = pool.kv_buffer[2]
+        rows = (torch.arange(523) % 127).bfloat16()[:, None, None].expand(-1, 1, 576)
+        main[src] = rows
+        slots = self._kpool_plan(523, 523).writes.write_loc
+        keys = torch.arange(130, dtype=INT8)[:, None].expand(-1, 128)
+        scales = torch.arange(1, 131, dtype=torch.float16)
+        pool.set_index_k_scale_buffer(10, slots, keys, scales)
+        tail = torch.arange(1, 4, dtype=torch.bfloat16)[:, None].expand(-1, 128)
+        pool.set_compress_tail_for_request(10, 2, tail, -tail, 3, 520)
+        snapshot = pool.get_cpu_copy(src, req_pool_index=2)
+        main.zero_()
+        pool.index_key_cache.buffer[2].fill_(42)
+        for buf in pool.get_compress_tail_buffers(10):
+            buf[2].zero_()
+        with self.assertRaises(ValueError):
+            pool.load_cpu_copy(snapshot, dst[:-1], req_pool_index=1)
+        with self.assertRaises(IndexError):
+            pool.load_cpu_copy(snapshot, -dst, req_pool_index=1)
+        self.assertFalse(main.any())
+        pool.load_cpu_copy(snapshot, dst, req_pool_index=torch.tensor([1]))
+        self.assertTrue(torch.equal(main[dst], rows))
+        k, s = pool.index_key_cache.get_local_page_views(10)
+        p, u = dst[3::4] // 512, (dst[3::4] // 4) % 128
+        self.assertTrue(torch.equal(k[p, u, 0], keys))
+        self.assertTrue(torch.equal(s[p, u, 0], scales))
+        # The incomplete group and earlier pages may belong to another request.
+        self.assertTrue(k[2, 2:].eq(42).all())
+        self.assertTrue(s[2, 2:].view(torch.uint8).eq(42).all())
+        self.assertTrue(pool.index_key_cache.buffer[2][0].eq(42).all())
+        for buf, expected in zip(pool.get_compress_tail_buffers(10), (tail, -tail)):
+            self.assertTrue(torch.equal(buf[1, [4, 5, 0]], expected))
+            self.assertFalse(buf[2].any())
+
     def test_shard_allocation_and_release_use_only_owned_layers(self):
         pool = self._pool(
             torch.bfloat16,

@@ -938,6 +938,21 @@ class NPUIndexKeyCache(IndexKeyCache):
             scales = scales.view(n, size, 1)
         return keys.view(n, size, 1, pool.index_head_dim), scales
 
+    def _snapshot_fields(self, indices: torch.Tensor):
+        """Select completed groups only. A request need not own the whole page."""
+        group = self.pool.index_kpool
+        slots = indices[group - 1 :: group] // group
+        size = self.pool.index_page_size
+        loc = (slots // size, slots % size)
+        for i, raw in enumerate(self.buffer):
+            if not raw.shape[0]:
+                continue
+            keys, scales = self._page_views(self._kernel_view(raw))
+            # Advanced indexing is not available for all FP8 device types.
+            yield ("index_k", i), keys.view(torch.uint8), loc
+            if scales is not None:
+                yield ("index_scale", i), scales, loc
+
     def store_key(
         self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
     ) -> None:
@@ -1187,6 +1202,111 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
         self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
     ) -> None:
         self.index_key_cache.store_key(layer_id, loc, index_k)
+
+    def _snapshot_fields(self, indices, req_pool_index):
+        """Pair each local field with its positions in request order."""
+        if indices.ndim != 1 or indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected a vector of token slots")
+        indices = indices.to(device=self.device, dtype=torch.long)
+        parallel = get_parallel()
+        if indices.numel():
+            span = 1 if self.dcp_replicated else parallel.attn_dcp_size
+            capacity = (self.size + self.page_size) * span
+            if not all(self.skip_topk_layers):
+                pages = self.index_key_cache._num_pages(self.index_buf_size)
+                capacity = min(capacity, pages * self.page_size)
+            if ((indices < 0) | (indices >= capacity)).any():
+                raise IndexError("Request slots outside NPU KV snapshot capacity")
+        rows = indices
+        if not self.dcp_replicated and parallel.attn_dcp_size > 1:
+            rows = localize_dcp_indices(
+                indices, parallel.attn_dcp_size, parallel.attn_dcp_rank
+            )
+            rows = rows[rows >= 0]
+        for i, buf in enumerate(self.kv_buffer):
+            if buf.shape[0]:
+                yield ("kv", i), buf.view(torch.uint8), (rows,)
+
+        # Index pages use global group slots, even for DCP-sharded main KV.
+        yield from self.index_key_cache._snapshot_fields(indices)
+        if self.kpool_use_compress:
+            if req_pool_index is None:
+                raise ValueError("KPool retraction requires a request row")
+            # A one-element vector would select a copy instead of a writable
+            # view. Resolve it once at this synchronous CPU transfer boundary.
+            if isinstance(req_pool_index, torch.Tensor):
+                req_pool_index = req_pool_index.item()
+            if not isinstance(req_pool_index, int) or isinstance(req_pool_index, bool):
+                raise TypeError("KPool retraction requires an integer request row")
+            for i, (keys, scores) in enumerate(
+                zip(self._compress_tail_k, self._compress_tail_score)
+            ):
+                if not keys.shape[0]:
+                    continue
+                if not 0 <= req_pool_index < keys.shape[0]:
+                    raise IndexError(f"Invalid tail request row {req_pool_index}")
+                yield ("tail_k", i), keys[req_pool_index], ()
+                yield ("tail_score", i), scores[req_pool_index], ()
+
+    def _snapshot_layout(self):
+        return (
+            self.model_layer_ids,
+            self.store_dtype,
+            self.index_k_store_dtype,
+            self.index_k_scale_dtype,
+            self.index_kpool,
+        )
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        """Copy owned rows only. Never materialize a remote layer for retraction."""
+        fields = {}
+        for name, buf, loc in self._snapshot_fields(indices, req_pool_index):
+            if not loc:
+                fields[name] = buf.to("cpu", copy=True, non_blocking=True)
+                continue
+            count = loc[0].numel()
+            saved = torch.empty(
+                (count, *buf.shape[len(loc) :]), dtype=buf.dtype, device="cpu"
+            )
+            for start in range(0, count, self.cpu_offloading_chunk_size):
+                chunk = slice(start, start + self.cpu_offloading_chunk_size)
+                saved[chunk].copy_(buf[tuple(x[chunk] for x in loc)], non_blocking=True)
+            fields[name] = saved
+        torch.get_device_module(self.device).synchronize()
+        return {
+            "layout": self._snapshot_layout(),
+            "length": indices.numel(),
+            "fields": fields,
+        }
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        if (
+            kv_cache_cpu["layout"] != self._snapshot_layout()
+            or kv_cache_cpu["length"] != indices.numel()
+        ):
+            raise ValueError("Incompatible NPU KV snapshot layout or request length")
+        targets = list(self._snapshot_fields(indices, req_pool_index))
+        fields = kv_cache_cpu["fields"]
+        if fields.keys() != {name for name, _, _ in targets}:
+            raise ValueError("NPU KV snapshot and local layers disagree")
+        # Validate all fields before changing any live storage.
+        for name, buf, loc in targets:
+            shape = (loc[0].numel(), *buf.shape[len(loc) :]) if loc else buf.shape
+            if fields[name].shape != shape or fields[name].dtype != buf.dtype:
+                raise ValueError(f"Incompatible NPU snapshot field {name}")
+        for name, buf, loc in targets:
+            saved = fields[name]
+            if not loc:
+                buf.copy_(saved, non_blocking=True)
+                continue
+            for start in range(0, len(saved), self.cpu_offloading_chunk_size):
+                chunk = slice(start, start + self.cpu_offloading_chunk_size)
+                buf[tuple(x[chunk] for x in loc)] = saved[chunk].to(
+                    buf.device, non_blocking=True
+                )
+        torch.get_device_module(self.device).synchronize()
 
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         # The parent moves main KV before the index cache checks group boundaries.

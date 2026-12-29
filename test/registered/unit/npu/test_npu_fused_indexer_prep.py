@@ -318,7 +318,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
         s_buf = torch.zeros((slots, 1), dtype=torch.float16)
         return types.SimpleNamespace(
             start_layer=0,
-            index_k_scale_buffer=s_buf,
+            indexer_quant=True,
             indexer_hadamard_128=hadamard,
             index_k_store_dtype=torch.int8,
             index_k_scale_dtype=torch.float16,

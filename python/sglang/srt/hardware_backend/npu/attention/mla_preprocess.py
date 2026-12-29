@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.hardware_backend.npu.attention.mla_cache import get_mla_cache_pages
 from sglang.srt.hardware_backend.npu.kv_capability import DSA_KV_QUANT_BLOCK_SIZE
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35, npu_format_cast
 from sglang.srt.model_executor.forward_context import (
@@ -421,7 +422,10 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
         return cos, sin
 
     def get_kv_cache_and_cache_idx(self, forward_batch):
-        k_cache, v_cache = get_token_to_kv_pool().get_kv_buffer(self.layer_id)
+        k_cache, v_cache = get_mla_cache_pages(get_token_to_kv_pool(), self.layer_id)
+        if v_cache is None:
+            # MLAProlog requires an empty BF16 kr_cache for packed C8.
+            v_cache = k_cache.new_empty((*k_cache.shape[:-1], 0), dtype=torch.bfloat16)
         slot_mapping = forward_batch.out_cache_loc.to(dtype=torch.int32)
         return k_cache, v_cache, slot_mapping
 

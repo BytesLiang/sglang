@@ -524,7 +524,7 @@ def _try_fused_prep_qwk(
     inner_pool = (
         raw_pool.full_kv_pool if hasattr(raw_pool, "full_kv_pool") else raw_pool
     )
-    use_quant = inner_pool.index_k_scale_buffer is not None
+    use_quant = inner_pool.indexer_quant
     if use_quant and inner_pool.index_k_store_dtype != torch.int8:
         return None
 
@@ -1000,23 +1000,26 @@ class DSANPUIndexerMixin:
                 "NPU DSA+DCP origin_out_cache_loc metadata has an incompatible "
                 f"length: {indexer_cache_loc.shape[0]} != {positions.shape[0]}"
             )
-        use_quant_indexer = pool.index_k_scale_buffer is not None
+        use_quant_indexer = pool.indexer_quant
         if use_quant_indexer and (self.num_init_tokens or self.num_local_tokens):
             raise NotImplementedError(
                 "NPU LSA does not support quantized indexer KV. "
                 "Use --kv-cache-dtype bfloat16; INT8 model weights remain supported."
             )
-        if k_fused and use_quant_indexer:
-            pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
-        elif use_quant_indexer:
+        if use_quant_indexer and not k_fused:
             k, k_scale = _quantize_npu_indexer_activation(
                 k,
                 pool.indexer_hadamard_128,
                 pool.index_k_store_dtype,
                 pool.index_k_scale_dtype,
             )
+        index_cache = getattr(pool, "index_key_cache", None)
+        if use_quant_indexer and index_cache is None:
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
-        if getattr(pool, "layer_shard_enabled", False):
+        if use_quant_indexer and index_cache is not None:
+            # V2 owns both fields in one page. Submit the pair exactly once.
+            index_cache.store_quantized(layer_id, indexer_cache_loc, k, k_scale)
+        elif getattr(pool, "layer_shard_enabled", False):
             # The split pool caches the CP-gathered full-sequence index rows
             # on non-owner ranks, skipping the get-time owner broadcast.
             # Only safe when this write covers the whole read range (no
@@ -1080,7 +1083,13 @@ class DSANPUIndexerMixin:
                     attn_backend.forward_metadata.actual_seq_lengths_q
                 )
 
-        past_key_states = pool.get_index_k_buffer(layer_id)
+        if index_cache is not None:
+            past_key_states, key_scale = index_cache.get_page_views(layer_id)
+        else:
+            past_key_states = pool.get_index_k_buffer(layer_id)
+            key_scale = (
+                pool.get_index_k_scale_buffer(layer_id) if use_quant_indexer else None
+            )
 
         if (
             self.rotary_emb is not None
@@ -1219,7 +1228,7 @@ class DSANPUIndexerMixin:
                     )
                     scales = {
                         "query_scale": query_scale,
-                        "key_scale": pool.get_index_k_scale_buffer(layer_id),
+                        "key_scale": key_scale,
                     }
                 plan = manager.lim_adapter.select(
                     query=query,
@@ -1258,7 +1267,7 @@ class DSANPUIndexerMixin:
                     key=past_key_states,
                     weights=op_weights,
                     query_dequant_scale=query_scale,
-                    key_dequant_scale=pool.get_index_k_scale_buffer(layer_id),
+                    key_dequant_scale=key_scale,
                     actual_seq_lengths_query=actual_seq_lengths_q.to(torch.int32),
                     actual_seq_lengths_key=actual_seq_lengths_kv.to(
                         device=k.device, dtype=torch.int32

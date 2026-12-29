@@ -2694,7 +2694,9 @@ class KVCacheConfigurator:
             resolve_npu_kv_capability,
         )
         from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+            NPUDSATokenToKVPoolV2,
             NPUMLATokenToKVPool,
+            NPUMLATokenToKVPoolV2,
         )
         from sglang.srt.mem_cache.kv_cache_dtype import resolve_indexer_quant_mode
 
@@ -2719,40 +2721,19 @@ class KVCacheConfigurator:
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
             is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
         )
-        indexer_layer_ids = None
-        if use_compact_indexer_layout:
-            indexer_layer_ids = tuple(
-                layer_id
-                for layer_id in range(
-                    self.layer_info.start_layer,
-                    self.layer_info.end_layer,
-                )
-                if not dsa_layer_skips_topk(self.model_config.hf_config, layer_id)
-            )
+        hf_config = self.model_config.hf_config
+        index_kpool = get_dsa_index_kpool(hf_config) if is_dsa_model else 1
+        layer_ids = range(self.layer_info.start_layer, self.layer_info.end_layer)
+        skip_topk_layers = None
+        if use_compact_indexer_layout or (index_kpool > 1 and not self.is_draft_worker):
+            skip_topk_layers = [
+                dsa_layer_skips_topk(hf_config, layer_id) for layer_id in layer_ids
+            ]
         # Only the DSA layout has a packed record; dense MLA and ModelSlim KV
         # pools keep their own layouts.
         kv_capability = (
             resolve_npu_kv_capability(self.kv_cache_dtype) if is_dsa_model else None
         )
-        dsa_pool_kwargs = {}
-        if is_dsa_model and get_dsa_index_kpool(self.model_config.hf_config) > 1:
-            hf_config = self.model_config.hf_config
-            dsa_pool_kwargs = {
-                "index_kpool": get_dsa_index_kpool(hf_config),
-                "index_kpool_compress": get_dsa_index_kpool_compress(hf_config),
-                "tail_extra_slots": (max_speculative_num_draft_tokens() or 0),
-                "max_running_requests": max_running_requests,
-                "skip_topk_layers": (
-                    None
-                    if self.is_draft_worker
-                    else [
-                        dsa_layer_skips_topk(hf_config, layer_id)
-                        for layer_id in range(
-                            self.layer_info.start_layer, self.layer_info.end_layer
-                        )
-                    ]
-                ),
-            }
         if kv_capability is not None and not kv_capability.supported:
             requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
             raise ValueError(
@@ -2809,47 +2790,85 @@ class KVCacheConfigurator:
                 "--enable-dsa-cache-layer-split. Disable the layer split or use "
                 "--kv-cache-dtype bf16."
             )
-        pool_cls = NPUMLATokenToKVPool
-        pool_kwargs = {}
+        use_v2 = envs.SGLANG_NPU_USE_MLA_KV_POOL_V2.get()
+        if use_v2:
+            pool_cls = (
+                NPUDSATokenToKVPoolV2 if is_dsa_model else NPUMLATokenToKVPoolV2
+            )
+            pool_kwargs = dict(dcp_replicated=self.is_draft_worker)
+            if is_dsa_model:
+                pool_kwargs["skip_topk_layers"] = skip_topk_layers
+        else:
+            pool_cls = NPUMLATokenToKVPool
+            pool_kwargs = dict(
+                indexer_layer_ids=(
+                    tuple(
+                        layer_id
+                        for layer_id, skip in zip(
+                            layer_ids, skip_topk_layers, strict=True
+                        )
+                        if not skip
+                    )
+                    if use_compact_indexer_layout
+                    else None
+                ),
+                is_draft_worker=self.is_draft_worker,
+            )
+        if index_kpool > 1:
+            pool_kwargs.update(
+                index_kpool=index_kpool,
+                index_kpool_compress=get_dsa_index_kpool_compress(hf_config),
+                tail_extra_slots=max_speculative_num_draft_tokens() or 0,
+                max_running_requests=max_running_requests,
+                skip_topk_layers=skip_topk_layers,
+            )
         if dsa_cp_layer_shard_rank is not None:
             from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
+                LayerSplitNPUDSATokenToKVPoolV2,
                 LayerSplitNPUMLATokenToKVPool,
             )
 
-            pool_cls = LayerSplitNPUMLATokenToKVPool
+            pool_cls = (
+                LayerSplitNPUDSATokenToKVPoolV2
+                if use_v2
+                else LayerSplitNPUMLATokenToKVPool
+            )
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
+        if pool_cls is not NPUMLATokenToKVPoolV2:
+            pool_kwargs.update(
+                index_head_dim=(
+                    self.model_config.index_head_dim if is_dsa_model else None
+                ),
+                index_size=index_size,
+                kv_cache_dim=(
+                    calculate_mla_kv_cache_dim(
+                        model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
+                    )
+                    if main_kv_packed
+                    else None
+                ),
+                kv_capability=kv_capability,
+                indexer_quant_mode=resolve_indexer_quant_mode(
+                    self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
+                ),
+                use_combined_kv_buffer=self.use_combined_kv_buffer,
+            )
         token_to_kv_pool = pool_cls(
             max_total_num_tokens,
             page_size=get_schedule().page_size,
             dtype=self.kv_cache_dtype,
             kv_lora_rank=self.model_config.kv_lora_rank,
             qk_rope_head_dim=self.model_config.qk_rope_head_dim,
-            index_head_dim=(self.model_config.index_head_dim if is_dsa_model else None),
-            index_size=index_size,
-            indexer_layer_ids=indexer_layer_ids,
-            kv_cache_dim=(
-                calculate_mla_kv_cache_dim(
-                    model_config=self.model_config, kv_cache_dtype=self.kv_cache_dtype
-                )
-                if main_kv_packed
-                else None
-            ),
-            kv_capability=kv_capability,
-            is_draft_worker=self.is_draft_worker,
-            indexer_quant_mode=resolve_indexer_quant_mode(
-                self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
-            ),
             layer_num=self.layer_info.num_effective_layers,
             device=self.device,
             enable_memory_saver=get_exec().features.enable_memory_saver,
             start_layer=self.layer_info.start_layer,
             end_layer=self.layer_info.end_layer,
-            use_combined_kv_buffer=self.use_combined_kv_buffer,
             modelslim_cache_layout=self.modelslim_cache_layout,
-            **dsa_pool_kwargs,
             **pool_kwargs,
         )
+        logger.info("Ascend MLA KV pool: %s", type(token_to_kv_pool).__name__)
         return token_to_kv_pool
 
     def _build_ascend_mha_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:

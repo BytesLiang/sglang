@@ -42,6 +42,9 @@ try:
         AscendAttnBackend,
         ForwardMetadata,
     )
+    from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+        NPUFusedMLAPreprocess,
+    )
     from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
         LayerSplitNPUDSATokenToKVPoolV2,
     )
@@ -207,6 +210,13 @@ def _build_pool(
         )
 
 
+def _scatter_rows(cache, indices, updates, *, impl):
+    if cache.dtype == FP8:
+        # CPU index_copy_ has no FP8 kernel.
+        cache, updates = cache.view(torch.uint8), updates.view(torch.uint8)
+    cache.index_copy_(0, indices.flatten().long(), updates)
+
+
 class TestLayerwiseMlaPool(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -220,12 +230,6 @@ class TestLayerwiseMlaPool(CustomTestCase):
             if rope is not None:
                 rope.copy_(rows[..., latent_width:])
 
-        def scatter_rows(cache, indices, updates, *, impl):
-            if cache.dtype == FP8:
-                # CPU index_copy_ has no FP8 kernel.
-                cache, updates = cache.view(torch.uint8), updates.view(torch.uint8)
-            cache.index_copy_(0, indices.flatten().long(), updates)
-
         self.enterContext(
             patch(
                 "sglang.srt.mem_cache.memory_pool.get_mla_kv_buffer_triton",
@@ -234,7 +238,7 @@ class TestLayerwiseMlaPool(CustomTestCase):
         )
         self.enterContext(
             patch.object(
-                memory_pool_npu, "scatter_nd_update_", new=scatter_rows, create=True
+                memory_pool_npu, "scatter_nd_update_", new=_scatter_rows, create=True
             )
         )
 
@@ -2075,6 +2079,10 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         indexer_kv_cache_dtype=None,
         disaggregation_mode="null",
         pp_size=1,
+        compact=False,
+        index_kpool=1,
+        build_pool=False,
+        use_v2=False,
     ):
         kvc = SimpleNamespace(
             modelslim_cache_layout=None,
@@ -2097,6 +2105,7 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
             device="cpu",
             use_mla_backend=True,
         )
+        kvc.model_config.hf_config.index_kpool = index_kpool
         kernel = SimpleNamespace(
             dsa_prefill_backend="ascend", dsa_decode_backend="ascend"
         )
@@ -2114,13 +2123,19 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         )
         with (
             get_context().override_server_args(page_size=4),
+            envs.SGLANG_NPU_USE_MLA_KV_POOL_V2.override(use_v2),
             patch.object(kv_cache_configurator, "_is_npu", True),
             patch.object(kv_cache_configurator, "_is_hip", False),
             patch.object(
                 kv_cache_configurator, "is_deepseek_dsa", return_value=is_dsa_model
             ),
             patch.object(
-                kv_cache_configurator, "_should_elide_dsa_index_k", return_value=False
+                kv_cache_configurator, "_should_elide_dsa_index_k", return_value=compact
+            ),
+            patch.object(
+                kv_cache_configurator,
+                "dsa_layer_skips_topk",
+                side_effect=lambda config, layer: layer == 1,
             ),
             patch.object(
                 kv_cache_configurator,
@@ -2158,14 +2173,78 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
                 return_value=SimpleNamespace(speculative_algorithm="NONE"),
             ),
             patch.object(memory_pool_npu, "NPUMLATokenToKVPool") as pool_cls,
+            patch.object(
+                memory_pool_npu,
+                "NPUDSATokenToKVPoolV2",
+                wraps=NPUDSATokenToKVPoolV2 if build_pool else None,
+            ) as v2_cls,
+            patch.object(
+                memory_pool_npu,
+                "NPUMLATokenToKVPoolV2",
+                wraps=NPUMLATokenToKVPoolV2 if build_pool else None,
+            ) as mla_v2_cls,
         ):
-            KVCacheConfigurator._build_ascend_mla_kv_pool(
+            pool = KVCacheConfigurator._build_ascend_mla_kv_pool(
                 kvc,
                 max_total_num_tokens=16,
                 max_running_requests=4,
                 is_dsa_model=is_dsa_model,
             )
+        if build_pool:
+            return pool
+        if v2_cls.called:
+            return v2_cls.call_args.kwargs
+        if mla_v2_cls.called:
+            return mla_v2_cls.call_args.kwargs
         return pool_cls.call_args.kwargs
+
+    def test_c8_v2_skips_only_shared_index_pages(self):
+        for dtype in (INT8, FP8):
+            self._use_npu(arch35=dtype == FP8)
+            with (
+                self.subTest(dtype=dtype),
+                patch("sglang.srt.mem_cache.memory_pool._is_npu", True),
+                memory_pool_npu.get_parallel().override(attn_dcp_size=1),
+            ):
+                pool = self._build_kwargs(
+                    dtype, is_dsa_model=True, compact=True, build_pool=True, use_v2=True
+                )
+                self.assertIsInstance(pool, NPUDSATokenToKVPoolV2)
+                self.assertEqual([buf.shape[0] for buf in pool.kv_buffer], [20, 20])
+                pages = pool.index_key_cache.buffer
+                self.assertEqual([buf.shape[0] for buf in pages], [5, 0])
+                self.assertEqual(pages[0].shape[1], 4 * (130 if dtype == INT8 else 132))
+
+    def test_mla_v2_pool_selection_follows_env(self):
+        self._use_npu(arch35=True)
+        for options in (
+            {},
+            dict(disaggregation_mode="prefill"),
+            dict(index_kpool=2),
+            dict(dcp_size=2),
+        ):
+            with self.subTest(**options):
+                kwargs = self._build_kwargs(
+                    FP8, is_dsa_model=True, compact=True, **options
+                )
+                self.assertEqual(kwargs["indexer_layer_ids"], (0,))
+                kwargs = self._build_kwargs(
+                    FP8, is_dsa_model=True, compact=True, use_v2=True, **options
+                )
+                self.assertNotIn("indexer_layer_ids", kwargs)
+                self.assertEqual(kwargs["skip_topk_layers"], [False, True])
+                if "index_kpool" in options:
+                    self.assertEqual(kwargs["index_kpool"], options["index_kpool"])
+
+        kwargs = self._build_kwargs(torch.bfloat16, is_dsa_model=True, use_v2=True)
+        self.assertIn("skip_topk_layers", kwargs)
+        kwargs = self._build_kwargs(
+            torch.bfloat16, is_dsa_model=False, use_v2=True
+        )
+        self.assertNotIn("indexer_layer_ids", kwargs)
+        self.assertNotIn("index_head_dim", kwargs)
+        self.assertNotIn("index_size", kwargs)
+        self.assertNotIn("kv_cache_dim", kwargs)
 
     def test_dsa_fp8_on_arch35_builds_the_packed_record(self):
         self._use_npu(arch35=True)
@@ -2546,8 +2625,63 @@ class _MockedNpuOpsTestCase(CustomTestCase):
         self.pool = _build_pool(INT8, arch35=False)
         self.out_cache_loc = torch.tensor([5, 6])
 
+    def _c8_v2_pool(self, dtype):
+        self.torch_npu.npu_scatter_nd_update_.side_effect = _scatter_rows
+        self.out_cache_loc = torch.tensor([127, 128])
+        with (
+            patch("sglang.srt.mem_cache.memory_pool._is_npu", True),
+            memory_pool_npu.get_parallel().override(attn_dcp_size=1),
+        ):
+            return NPUDSATokenToKVPoolV2(
+                size=256,
+                page_size=128,
+                dtype=dtype,
+                kv_lora_rank=KV_LORA_RANK,
+                qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+                layer_num=2,
+                index_head_dim=INDEX_HEAD_DIM,
+                device="cpu",
+                enable_memory_saver=False,
+                kv_capability=resolve_kv_capability(
+                    kv_cache_dtype=dtype, is_arch35=dtype == FP8, soc_name="test"
+                ),
+            )
+
 
 class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
+    def test_v2_prolog_and_sparse_reader_share_packed_pages(self):
+        for dtype in (INT8, FP8):
+            with self.subTest(dtype=dtype):
+                pool = self._c8_v2_pool(dtype)
+                self.enterContext(
+                    patch.object(
+                        pool,
+                        "get_kv_buffer",
+                        side_effect=AssertionError("Packed C8 should read only K"),
+                    )
+                )
+                with patch(
+                    "sglang.srt.hardware_backend.npu.attention.mla_preprocess."
+                    "get_token_to_kv_pool",
+                    return_value=pool,
+                ):
+                    pages, kr, slots = NPUFusedMLAPreprocess.get_kv_cache_and_cache_idx(
+                        SimpleNamespace(layer_id=1),
+                        _decode_forward_batch(self.out_cache_loc),
+                    )
+                self.assertEqual(pages.shape, (3, 128, 1, 656))
+                self.assertEqual(kr.shape, (3, 128, 1, 0))
+                self.assertEqual(kr.dtype, torch.bfloat16)
+                self.assertEqual(slots.dtype, torch.int32)
+                _, reader, _ = self._decode(pool)
+                key = reader.call_args.kwargs["key"]
+                self.assertIs(reader.call_args.kwargs["value"], key)
+                self.assertEqual(key.data_ptr(), pages.data_ptr())
+                self.assertEqual(key.shape, pages.shape)
+                for page, offset in ((0, 127), (1, 0)):
+                    scales = pages[page, offset, 0, 640:].view(torch.float32)
+                    torch.testing.assert_close(scales, torch.ones(4))
+
     def test_decode_writes_and_reads_the_packed_record(self):
         """Sparse attention reads the record by the pool's packed flag, not the
         FP8 dtype: INT8 on A2 and FP8 on arch35."""
@@ -2866,6 +3000,30 @@ class TestInt8MainKvIndexer(_MockedNpuOpsTestCase):
         self.assertEqual(written.dtype, bf16)
         key = self.torch_npu.npu_lightning_indexer.call_args.kwargs["key"]
         self.assertEqual(key.dtype, bf16)
+
+    def test_v2_indexer_scores_the_same_pages_it_writes_across_a_boundary(self):
+        for dtype, scale_dtype in ((INT8, torch.float16), (FP8, torch.float32)):
+            with (
+                self.subTest(dtype=dtype),
+                patch.object(torch.ops, "npu", create=True) as ops,
+            ):
+                pool = self._c8_v2_pool(dtype)
+                raw = pool.index_key_cache.buffer[0]
+                raw.fill_(42)
+                self._run_indexer(pool)
+                args = ops.npu_quant_lightning_indexer.call_args.kwargs
+                keys, scales = args["key"], args["key_dequant_scale"]
+                self.assertEqual((keys.dtype, scales.dtype), (dtype, scale_dtype))
+                self.assertEqual(keys.data_ptr(), raw.data_ptr())
+                self.assertEqual(scales.data_ptr(), raw.data_ptr() + 128 * 128)
+                self.assertEqual(keys.stride(0), raw.stride(0))
+                self.assertEqual(
+                    scales.stride(0) * scales.element_size(), raw.stride(0)
+                )
+                for page, offset in ((0, 127), (1, 0)):
+                    self.assertTrue((keys[page, offset].view(torch.uint8) == 0).all())
+                    self.assertEqual(scales[page, offset].item(), 1.0)
+                self.assertTrue((raw[2] == 42).all())
 
     def test_int8_indexer_quantizes_on_an_int8_main_kv(self):
         """Default and explicit INT8 indexers write keys and scales."""

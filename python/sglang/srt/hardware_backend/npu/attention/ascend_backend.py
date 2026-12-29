@@ -42,6 +42,7 @@ from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
 from sglang.srt.hardware_backend.npu.attention.mla_cache import (
     build_mla_prefix_token_indices,
     gather_mla_cache_tokens,
+    get_mla_cache_pages,
 )
 from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
@@ -2508,12 +2509,16 @@ class AscendAttnBackend(AttentionBackend):
                     cp_gathered_full=(use_cp and no_prefix),
                     cp_gathered_chunk=(use_cp and not no_prefix),
                 )
+            elif self.token_to_kv_pool.dsa_kv_cache_store_fp8:
+                self.token_to_kv_pool.set_mla_kv_buffer(
+                    layer, forward_batch.out_cache_loc, k, k_rope
+                )
             else:
                 self.token_to_kv_pool.set_kv_buffer(
                     layer, forward_batch.out_cache_loc, k, k_rope
                 )
         q_nope, q_pe = q, q_rope
-        k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
+        k_nope, k_pe = get_mla_cache_pages(self.token_to_kv_pool, layer.layer_id)
 
         # The BF16 MLA interface needs explicit zero RoPE tensors.
         if (

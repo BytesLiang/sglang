@@ -73,7 +73,7 @@ def _mode(*, extend=False, draft_extend_v2=False, target_verify=False):
 
 class _Pool:
     def __init__(self, index_k):
-        self.index_k_scale_buffer = None
+        self.indexer_quant = False
         self.layer_shard_enabled = False
         self.set_calls = []
         self._index_k = index_k

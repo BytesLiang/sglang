@@ -380,6 +380,10 @@ class TestForwardSparse(CustomTestCase):
     def test_fp8_cache_uses_fp8_sparse(self):
         backend = self._backend(kv_cache_dtype=torch.float8_e4m3fn)
         backend.token_to_kv_pool.dsa_kv_cache_store_fp8 = True
+        backend.token_to_kv_pool.get_kv_buffer.return_value = (
+            torch.zeros(2, 2, 1, 8),
+            torch.empty(2, 2, 1, 0, dtype=torch.bfloat16),
+        )
         out = torch.zeros(3, 1, 8)
         with (
             patch.object(ab, "get_dsa_token_shard_plan", return_value=None),
@@ -401,6 +405,7 @@ class TestForwardSparse(CustomTestCase):
             )
         self.assertIs(result, out)
         fp8.assert_called_once()
+        self.assertEqual(fp8.call_args.args[2].shape, (2, 2, 1, 8))
 
     def test_dcp_target_uses_dcp_sparse(self):
         backend = self._backend(dsa_dcp_target=True)

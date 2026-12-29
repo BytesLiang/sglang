@@ -5,6 +5,20 @@ from collections.abc import Sequence
 import torch
 
 
+def get_mla_cache_pages(
+    pool, layer_id: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return paged MLA cache fields, with packed C8 requiring only K."""
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+        NPUDSATokenToKVPoolV2,
+    )
+
+    if isinstance(pool, NPUDSATokenToKVPoolV2) and pool.dsa_kv_cache_store_fp8:
+        key = pool.get_key_buffer(layer_id)
+        return key.view(-1, pool.page_size, 1, key.shape[-1]), None
+    return pool.get_kv_buffer(layer_id)
+
+
 def build_mla_prefix_token_indices(
     prefix_lens: Sequence[int], page_size: int, *, device: torch.device
 ) -> torch.Tensor:

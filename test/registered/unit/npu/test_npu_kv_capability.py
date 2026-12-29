@@ -282,6 +282,22 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 self.assertFalse(key[511, :, 512:].any())
                 self.assertFalse(pool.get_key_buffer(8)[511].any())
 
+    def test_bf16_v2_shared_topk_and_index_page_views(self):
+        # A nonzero layer offset catches use of global IDs as local mask indices.
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=NPUDSATokenToKVPoolV2,
+            skip_topk_layers=[False, True, False],
+        )
+        self.assertEqual(pool.get_index_k_buffer(9).shape[0], 0)
+        self.assertEqual(pool.get_kv_size_bytes(), 512 * (3 * 1152 + 2 * 256))
+        slots = torch.tensor([255, 256])
+        keys = torch.arange(256, dtype=torch.bfloat16).view(2, 128)
+        pool.set_index_k_buffer(10, slots, keys)
+        pages = pool.get_index_k_buffer(10)
+        self.assertEqual(pages.shape, (4, 128, 1, 128))
+        torch.testing.assert_close(pages[[1, 2], [127, 0], 0], keys)
+
     def test_gather_physical_slots_waits_for_selected_layer(self):
         layer = SimpleNamespace(layer_id=8)
         slots = torch.tensor([511, 128, 131, 128], dtype=torch.int32)
@@ -695,7 +711,6 @@ class TestLayerwiseMlaPool(CustomTestCase):
                 self.assertEqual(shard.get_state_layer_ids(), [10])
                 self.assertEqual(shard.get_kv_layer_ids(), [10])
                 self.assertEqual(shard.layer_shard_start, 10)
-                self.assertEqual(shard.get_kv_transfer_layer_span(1), 1)
                 # Only the owner has request tails. Both scratch buffers are persistent.
                 self.assertEqual(
                     shard.get_kv_size_bytes(),
@@ -1338,7 +1353,9 @@ class TestLayerwiseMlaPool(CustomTestCase):
                         cache.get_page_views(8)
                         pool.set_index_k_buffer(8, loc, keys)
                     else:
+                        payload_count = len(payloads)
                         pool.prefetch_index_k_buffer(8)
+                        self.assertEqual(len(payloads), payload_count)
                         scales = torch.full((n,), 0.5, dtype=torch.float16)
                         pool.set_index_k_scale_buffer(8, loc, keys, scales)
                     k, s = cache.get_page_views(8)
@@ -1347,44 +1364,192 @@ class TestLayerwiseMlaPool(CustomTestCase):
                         self.assertEqual(s[0, 3].item(), 0.5)
                 self.assertFalse(payloads)
 
-    def test_dsa_shard_shape_probe_preserves_prefetch(self):
-        """A shape query must not fetch the first layer or evict a pending read."""
+    def test_dsa_shard_rejects_kv_sharing(self):
+        with self.assertRaisesRegex(
+            ValueError, "Layer sharding is incompatible with KV sharing"
+        ):
+            self._pool(
+                torch.bfloat16,
+                pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                layer_shard_rank=1,
+                layer_shard_size=2,
+                skip_kv_layers=[True, False, False],
+            )
+
+    def test_dsa_shard_gathered_mla_writes_preserve_prefix_on_both_ranks(self):
+        """A delayed prefix copy must finish before either rank patches new slots."""
+        cp = SimpleNamespace(ranks=[2, 5], device_group=object())
+        self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
+        owner, peer = [
+            self._pool(
+                torch.bfloat16,
+                pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                layer_shard_rank=rank,
+                layer_shard_size=2,
+            )
+            for rank in range(2)
+        ]
+        layer = SimpleNamespace(layer_id=10)
+        slots = torch.tensor([255, 128, 3, 4])
+        rows = torch.arange(4 * 576, dtype=torch.bfloat16).view(4, 1, 576)
+
+        def write(pool, selection, **flags):
+            pool.set_mla_kv_buffer(
+                layer,
+                KVWriteLoc(slots[selection], physical=True),
+                rows[selection, :, :512],
+                rows[selection, :, 512:],
+                layer_id_override=8,
+                **flags,
+            )
+
+        # Snapshot the owner's pre-write bytes. Deliver them only on wait().
+        def broadcast(tensor, src, group, async_op):
+            self.assertEqual(src, 2)
+            self.assertEqual(tensor.shape, (256, 1, 1152))
+            snapshot = owner.kv_buffer[0][:256].view(torch.uint8).clone()
+            return SimpleNamespace(wait=lambda: tensor.copy_(snapshot))
+
+        transfers = self.enterContext(
+            patch.object(torch.distributed, "broadcast", side_effect=broadcast)
+        )
+        for pool in (owner, peer):
+            write(pool, slice(0, 1), cp_gathered_full=True)
+            torch.testing.assert_close(pool.get_key_buffer(8)[slots[:1]], rows[:1])
+            write(pool, slice(1, 2), cp_gathered_chunk=True)
+            torch.testing.assert_close(pool.get_key_buffer(8)[slots[:2]], rows[:2])
+        transfers.assert_not_called()
+        self.assertEqual(peer.kv_buffer[0].shape[0], 0)
+
+        # An ordinary write invalidates the copy. Prefetch before patching it.
+        for pool in (owner, peer):
+            write(pool, slice(2, 3))
+            pool.prefetch_kv_buffer(8, used_bound=256)
+        self.assertEqual(transfers.call_count, 2)
+        for pool in (owner, peer):
+            write(pool, slice(3, 4), cp_gathered_chunk=True)
+            torch.testing.assert_close(pool.get_key_buffer(8)[slots], rows)
+        self.assertEqual(transfers.call_count, 2)
+
+    def test_dsa_shard_prefetch_bounds_include_whole_pooled_index_pages(self):
         cp = SimpleNamespace(ranks=[0, 1], device_group=object())
         self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
-        for skip_first in (False, True):
-            with self.subTest(skip_first=skip_first):
-                pool = self._pool(
-                    torch.bfloat16,
-                    pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
-                    layer_shard_rank=1,
-                    layer_shard_size=2,
-                    skip_kv_layers=[skip_first, False, False],
-                )
-                with patch.object(torch.distributed, "broadcast") as broadcast:
-                    pool.prefetch_kv_buffer(9)
-                    pool.layer_transfer_counter = MagicMock()
-                    self.assertEqual(
-                        pool.get_kv_buffer_shape(), ((512, 1, 576), (512, 1, 512))
+        for rank in (0, 1):
+            # Each 128-token page carries 32 BF16 keys.
+            for bound, rows, pages in (
+                (128, 128, 1),
+                (129, 129, 2),
+                (0, 512, 4),
+                (-1, 512, 4),
+                (513, 512, 4),
+                (None, 512, 4),
+            ):
+                with self.subTest(rank=rank, bound=bound), patch.object(
+                    torch.distributed, "broadcast"
+                ) as broadcast:
+                    pool = self._pool(
+                        torch.bfloat16,
+                        pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                        layer_shard_rank=rank,
+                        layer_shard_size=2,
+                        skip_topk_layers=[False, True, True],
+                        index_kpool=4,
+                        index_kpool_compress=True,
+                        max_running_requests=2,
                     )
-                    pool.post_capture_active = True
-                    with pool.backed_prefix_view(129):
-                        self.assertEqual(
-                            pool.get_kv_buffer_shape(), ((256, 1, 576), (256, 1, 512))
-                        )
-                    pool.layer_transfer_counter.wait_until.assert_not_called()
-                    broadcast.return_value.wait.assert_not_called()
-                    self.assertEqual(pool.get_key_buffer(9).shape, (512, 1, 576))
-                    broadcast.return_value.wait.assert_called_once()
-                    broadcast.assert_called_once()
+                    # The owner needs no remote index scratch but still broadcasts.
+                    self.assertEqual(pool.remote_index_buffer is None, rank == 0)
+                    pool.prefetch_kv_buffer(8, used_bound=bound)
+                    pool.prefetch_index_k_buffer(8, used_bound=bound)
+                    kv, index = [call.args[0] for call in broadcast.call_args_list]
+                    self.assertEqual(kv.nbytes, rows * 1152)
+                    self.assertEqual(index.nbytes, pages * 32 * 128 * 2)
 
-    def test_dsa_shard_broadcast_waits_and_discards_stale_layers(self):
+    def test_dsa_shard_gathered_index_chunk_completes_prefetched_pages(self):
+        cp = SimpleNamespace(ranks=[0, 1], device_group=object())
+        self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
+        owner, peer = [
+            self._pool(
+                torch.bfloat16,
+                pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+                layer_shard_rank=rank,
+                layer_shard_size=2,
+            )
+            for rank in range(2)
+        ]
+        keys = torch.arange(3 * 128, dtype=torch.bfloat16).view(3, 128)
+        slots = torch.tensor([128, 3, 256])
+        owner.set_index_k_buffer(8, slots[:1], keys[:1])
+
+        def broadcast(tensor, src, group, async_op):
+            self.assertEqual(tensor.shape[0], 2)
+            snapshot = owner.index_key_cache.buffer[0][:2].clone()
+            return SimpleNamespace(wait=lambda: tensor.copy_(snapshot))
+
+        with patch.object(torch.distributed, "broadcast", side_effect=broadcast) as tx:
+            for pool in (owner, peer):
+                pool.prefetch_index_k_buffer(8, used_bound=129)
+                pool.prefetch_index_k_buffer(8, used_bound=128)
+            for pool in (owner, peer):
+                pool.set_index_k_buffer(8, slots[1:], keys[1:], cp_gathered_chunk=True)
+                pages = pool.get_index_k_buffer(8)
+                torch.testing.assert_close(pages.view(-1, 128)[slots], keys)
+            self.assertEqual(tx.call_count, 2)
+
+    def test_dsa_shard_ordinary_write_discards_partial_prefetch(self):
+        cp = SimpleNamespace(ranks=[0, 1], device_group=object())
+        self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+            layer_shard_rank=1,
+            layer_shard_size=2,
+        )
+        sizes = []
+
+        def broadcast(tensor, src, group, async_op):
+            sizes.append(tensor.shape[0])
+            return SimpleNamespace(wait=lambda: tensor.fill_(len(sizes)))
+
+        with patch.object(torch.distributed, "broadcast", broadcast):
+            pool.prefetch_kv_buffer(8, used_bound=129)
+            # An ordinary write invalidates the pending prefix on every rank.
+            pool.set_mla_kv_buffer(
+                SimpleNamespace(layer_id=8),
+                torch.tensor([129]),
+                torch.ones(1, 1, 512),
+                torch.ones(1, 1, 64),
+            )
+            self.assertTrue(pool.get_key_buffer(8).view(torch.uint8).eq(2).all())
+            self.assertEqual(sizes, [129, 512])
+
+    def test_dsa_shard_chunk_without_prefix_needs_owner_broadcast(self):
+        cp = SimpleNamespace(ranks=[2, 5], device_group=object())
+        self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
+        pool = self._pool(
+            torch.bfloat16,
+            pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
+            layer_shard_rank=1,
+            layer_shard_size=2,
+        )
+        layer = SimpleNamespace(layer_id=8)
+        loc = torch.tensor([1])
+        latent, rope = torch.ones(1, 1, 512), torch.ones(1, 1, 64)
+        pool.set_mla_kv_buffer(layer, loc, latent, rope, cp_gathered_chunk=True)
+        with patch.object(torch.distributed, "broadcast") as broadcast:
+            broadcast.return_value.wait.side_effect = (
+                lambda: pool.remote_kv_buffer.fill_(7)
+            )
+            self.assertTrue(pool.get_key_buffer(8)[2].eq(7).all())
+            broadcast.assert_called_once()
+
+    def test_dsa_shard_broadcast_waits_and_invalidates_on_write(self):
         pool = self._pool(
             torch.bfloat16,
             pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
             layer_shard_rank=1,
             layer_shard_size=2,
             skip_topk_layers=[False, True, False],
-            indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
         )
         cp = SimpleNamespace(ranks=[2, 5], device_group=object())
         self.enterContext(memory_pool_npu.get_parallel().override(attn_cp_group=cp))
@@ -1405,7 +1570,7 @@ class TestLayerwiseMlaPool(CustomTestCase):
 
         self.enterContext(patch.object(torch.distributed, "broadcast", broadcast))
         pool.prefetch_index_k_buffer(9)
-        pool.prefetch_kv_buffer(8, used_bound=1)
+        pool.prefetch_kv_buffer(8, used_bound=512)
         pool.prefetch_kv_buffer(8)
         self.assertEqual(transfers, [2])
         key, value = pool.get_kv_buffer(8)
@@ -1413,38 +1578,30 @@ class TestLayerwiseMlaPool(CustomTestCase):
         self.assertTrue(key.view(torch.uint8).eq(1).all())
         self.assertEqual(key.data_ptr(), value.data_ptr())
         pool.prefetch_kv_buffer(9)
-        # A pending layer 9 transfer has already evicted the layer 8 scratch.
-        self.assertTrue(pool.get_key_buffer(8).view(torch.uint8).eq(5).all())
-        self.assertEqual(transfers, [2, -2] * 3)
+        self.assertTrue(pool.get_key_buffer(9).view(torch.uint8).eq(3).all())
+        self.assertEqual(transfers, [2, -2] * 2)
         pool.prefetch_index_k_buffer(8)
         self.assertIsNone(pool.index_key_cache.get_local_page_views(8))
         self.assertEqual(transfers[-1], -2)
         keys, scales = pool.index_key_cache.get_page_views(8)
-        self.assertTrue(keys.view(torch.uint8).eq(9).all())
-        self.assertTrue(scales.view(torch.uint8).eq(9).all())
-        self.assertEqual(transfers, [2, -2] * 5)
+        self.assertTrue(keys.view(torch.uint8).eq(7).all())
+        self.assertIsNone(scales)
+        self.assertEqual(transfers, [2, -2] * 4)
         # Owner participates even when it can serve the view locally.
         pool.prefetch_kv_buffer(10)
         loc = torch.tensor([4])
         layer = SimpleNamespace(layer_id=8)
         rows = torch.ones(1, 1, 576, dtype=torch.bfloat16)
         for lid in (8, 10):
-            pool.set_kv_buffer(layer, loc, rows, None, layer_id_override=lid)
             pool.set_mla_kv_buffer(layer, loc, rows[..., :512], rows[..., 512:], lid)
         self.assertEqual(transfers[-2:], [5, -5])
         self.assertTrue(pool.get_key_buffer(10)[4].eq(1).all())
         self.assertEqual(transfers[-4:], [5, -5] * 2)
         snapshot = pool.get_cpu_copy(loc)
         pool.move_kv_cache(loc + 1, loc)
-        self.assertTrue(pool.get_key_buffer(10)[5].eq(1).all())
-        self.assertEqual(transfers[-6:], [5, -5] * 3)
+        self.assertTrue(pool.kv_buffer[2][5].eq(1).all())
         pool.load_cpu_copy(snapshot, loc + 2)
-        self.assertTrue(pool.get_key_buffer(10)[6].eq(1).all())
-        self.assertEqual(transfers[-8:], [5, -5] * 4)
-        pool.prefetch_kv_buffer(9)
-        pool.prefetch_index_k_buffer(10)
-        pool._clear_buffers()
-        self.assertEqual(transfers[-4:], [2, 5, -2, -5])
+        self.assertTrue(pool.kv_buffer[2][6].eq(1).all())
 
     def test_dsa_shard_restore_remaps_complete_groups_and_request_row(self):
         pool = self._pool(
@@ -1496,7 +1653,7 @@ class TestLayerwiseMlaPool(CustomTestCase):
             self.assertTrue(torch.equal(buf[1, [4, 5, 0]], expected))
             self.assertFalse(buf[2].any())
 
-    def test_shard_allocation_and_release_use_only_owned_layers(self):
+    def test_shard_allocation_uses_only_owned_layers(self):
         pool = self._pool(
             torch.bfloat16,
             pool_cls=LayerSplitNPUDSATokenToKVPoolV2,
@@ -1509,19 +1666,6 @@ class TestLayerwiseMlaPool(CustomTestCase):
         expected_bytes = 2 * (589824 + 4 * 32768)
         self.assertEqual(pool.mem_usage * 2**30, expected_bytes)
         self.assertEqual(pool.get_kv_size_bytes(), expected_bytes)
-        storage = [
-            weakref.ref(t)
-            for t in (
-                *pool.kv_buffer,
-                pool.data_ptrs,
-                *pool.index_key_cache.buffer,
-                pool.remote_kv_buffer,
-                pool.remote_index_buffer,
-            )
-        ]
-        pool._clear_buffers()
-        self.assertTrue(all(ref() is None for ref in storage))
-        self.assertEqual(pool.mem_usage, 0)
 
     def test_dcp_draft_keeps_global_rows_for_every_layer(self):
         parallel = SimpleNamespace(attn_dcp_size=2, dcp_enabled=True)

@@ -1198,6 +1198,10 @@ class NPUDSATokenToKVPoolV2(NPUMainKVMixin, DSATokenToKVPool):
     def _create_index_key_cache(self) -> NPUIndexKeyCache:
         return NPUIndexKeyCache(self, self.index_buf_size)
 
+    def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
+        keys, _ = self.index_key_cache.get_page_views(layer_id)
+        return keys
+
     def set_index_k_buffer(
         self, layer_id: int, loc: torch.Tensor, index_k: torch.Tensor
     ) -> None:

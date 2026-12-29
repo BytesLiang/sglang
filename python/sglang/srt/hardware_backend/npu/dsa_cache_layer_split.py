@@ -54,6 +54,9 @@ class LayerSplitNPUIndexKeyCache(NPUIndexKeyCache):
         pool._register_split_kind(KIND_INDEX, remote_index_buffer)
 
     def get_buffer(self, layer_id: int) -> torch.Tensor:
+        layer_idx = self.pool._local_layer_idx(layer_id)
+        if self.pool.skip_topk_layers[layer_idx]:
+            return self._kernel_view(self.buffer[layer_idx])
         pages = self.pool._read_split_buffer(
             KIND_INDEX, layer_id, self.pool.layer_transfer_counter
         )
@@ -62,18 +65,20 @@ class LayerSplitNPUIndexKeyCache(NPUIndexKeyCache):
     def get_local_buffer(self, layer_id: int) -> torch.Tensor:
         # Both scatter and in-place kernel writes borrow through this door.
         # Even ranks without local pages must invalidate their old copy.
-        self.pool.invalidate_index_layer(layer_id)
+        self.pool._invalidate_layer(KIND_INDEX, layer_id)
         return super().get_local_buffer(layer_id)
 
 
 class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2):
-    """Owner-local writes and paired CP reads of combined rows and index pages."""
+    """Owner-local storage with CP scratch for combined rows and index pages."""
 
     def __init__(self, *args, layer_shard_rank: int, layer_shard_size: int, **kwargs):
         if not 0 <= layer_shard_rank < layer_shard_size:
             raise ValueError("Invalid NPU layer shard rank")
         if kwargs.get("enable_sparsity_driven_kv_offload"):
             raise ValueError("Layer sharding is incompatible with sparse KV offload")
+        if any(kwargs.get("skip_kv_layers") or ()):
+            raise ValueError("Layer sharding is incompatible with KV sharing")
         self._init_layer_split(layer_shard_rank, layer_shard_size)
         super().__init__(*args, **kwargs)
         self.layer_shard_start = self.start_layer + self._owned_local_layer_range()[0]
@@ -87,7 +92,7 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
         # Resolve the NPU row layout before sizing the remote layer.
         super()._create_buffers()
         remote_kv_buffer = self._allocate_remote_buffer(
-            self.skip_kv_layers,
+            [False] * self.layer_num,
             (self.size + self.page_size, 1, self.kv_cache_dim),
             self.store_dtype,
         )
@@ -130,29 +135,28 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
         )
 
     def _local_layer_idx(self, layer_id: int) -> int:
-        i = layer_id - self.start_layer
-        if not 0 <= i < self.layer_num:
-            raise IndexError(f"Layer {layer_id} is outside this pool")
-        return i
+        return layer_id - self.start_layer
 
     def _local_buffer(self, kind: str, layer_id: int) -> torch.Tensor:
         i = self._local_layer_idx(layer_id)
         return self.kv_buffer[i] if kind == KIND_KV else self.index_key_cache.buffer[i]
 
     def _split_broadcast_units(self, kind, layer_id, index):
-        # Transfer the encoded storage verbatim, including packed FP8 records.
-        if self._is_layer_owned(layer_id):
-            src = self._local_buffer(kind, layer_id)
-            return [(src.view(torch.uint8), None)]
-        return [(None, self._split_scratch(kind).view(torch.uint8))]
-
-    def _skipped(self, kind: str, layer_id: int) -> bool:
-        i = self._local_layer_idx(layer_id)
-        return self.skip_kv_layers[i] if kind == KIND_KV else self.skip_topk_layers[i]
+        owned = self._is_layer_owned(layer_id)
+        buffer = (
+            self._local_buffer(kind, layer_id) if owned else self._split_scratch(kind)
+        )
+        # Slice before reinterpreting packed records as bytes. Both ranks use
+        # the same storage-row count, even for pages with embedded scales.
+        if index is not None and index > 0:
+            if kind == KIND_INDEX:
+                # KPool reduces the keys per page, not the tokens it covers.
+                index = (index + self.page_size - 1) // self.page_size
+            buffer = buffer[:index]
+        payload = buffer.view(torch.uint8)
+        return [(payload, None)] if owned else [(None, payload)]
 
     def _read_split_buffer(self, kind, layer_id, counter=None):
-        if self._skipped(kind, layer_id):
-            return self._local_buffer(kind, layer_id)
         # All ranks enter the same collective, including the source.
         self._ensure_remote_kind(kind, layer_id, layer_transfer_counter=counter)
         if self._is_layer_owned(layer_id):
@@ -166,41 +170,6 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
             return rows
         return rows[: self._backed_view_rows]
 
-    def get_kv_buffer_shape(self) -> Tuple[torch.Size, torch.Size]:
-        # Shape probes can run on a single rank. Reading a layer here would
-        # launch a collective and could evict an unrelated prefetch.
-        rows = 0 if all(self.skip_kv_layers) else self.size + self.page_size
-        if self._backed_view_rows is not None:
-            rows = min(rows, self._backed_view_rows)
-
-        def view_shape(width):
-            # The MLA getters slice storage columns before viewing as self.dtype.
-            columns = width * self.store_dtype.itemsize // self.dtype.itemsize
-            return torch.Size((rows, 1, columns))
-
-        return view_shape(self.kv_cache_dim), view_shape(self.kv_lora_rank)
-
-    def _prefetch_layer(self, kind, layer_id, counter=None, transfer_idx=None):
-        if self._skipped(kind, layer_id):
-            return
-        st = self._split_state(kind)
-        if st.remote_layer_id == layer_id or st.pending_remote_layer_id == layer_id:
-            return
-        # One scratch per kind. A new kick immediately evicts the previous
-        # layer, including when the subsequent read goes back to that layer.
-        self._finalize_pending_kind(kind, set_remote_layer_id=False)
-        st.remote_layer_id = None
-        self._prefetch_kind(
-            kind,
-            layer_id,
-            layer_transfer_counter=(
-                self.layer_transfer_counter if counter is None else counter
-            ),
-            layer_transfer_idx=(
-                layer_id - self.start_layer if transfer_idx is None else transfer_idx
-            ),
-        )
-
     def prefetch_kv_buffer(
         self,
         layer_id: int,
@@ -208,74 +177,105 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
         layer_transfer_idx: Optional[int] = None,
         used_bound: Optional[int] = None,
     ) -> None:
-        # A prefix alone cannot serve a full read without patching the new rows.
-        self._prefetch_layer(
-            KIND_KV, layer_id, layer_transfer_counter, layer_transfer_idx
+        self._prefetch_kind(
+            KIND_KV,
+            layer_id,
+            used_bound or 0,
+            layer_transfer_counter=layer_transfer_counter,
+            layer_transfer_idx=layer_transfer_idx,
         )
 
     def prefetch_index_k_buffer(
         self, layer_id: int, used_bound: Optional[int] = None
     ) -> None:
-        self._prefetch_layer(KIND_INDEX, layer_id)
+        # Quantized indexers keep the get-time broadcast, as they do not
+        # patch the scratch with CP-gathered keys and scales.
+        if (
+            self.index_k_scale_dtype is not None
+            or self.skip_topk_layers[self._local_layer_idx(layer_id)]
+        ):
+            return
+        self._prefetch_kind(KIND_INDEX, layer_id, used_bound or 0)
 
     def _invalidate_layer(self, kind, layer_id):
         if self._split_state(kind).pending_remote_layer_id == layer_id:
             self._finalize_pending_kind(kind, set_remote_layer_id=False)
         self._invalidate_kind_cache(kind, layer_id)
 
-    def invalidate_index_layer(self, layer_id: int) -> None:
-        self._invalidate_layer(KIND_INDEX, layer_id)
-
-    def _can_write_kv(self, layer_id):
-        self._invalidate_layer(KIND_KV, layer_id)
-        return self._local_buffer(KIND_KV, layer_id).shape[0] != 0
-
-    def set_kv_buffer(
+    def set_mla_kv_buffer(
         self,
         layer,
         loc_info,
-        cache_k,
-        cache_v,
+        cache_k_nope,
+        cache_k_rope,
         layer_id_override=None,
         *,
         cp_gathered_full=False,
         cp_gathered_chunk=False,
     ):
-        # Gathered writes use the same owner-only path. The next read will
-        # broadcast fresh data even if the prefix was prefetched before set.
         layer_id = layer.layer_id if layer_id_override is None else layer_id_override
-        if self._can_write_kv(layer_id):
-            super().set_kv_buffer(layer, loc_info, cache_k, cache_v, layer_id)
+        st = self._split_state(KIND_KV)
+        prefix_broadcast_pending = (
+            st.pending_remote_broadcast and st.pending_remote_layer_id == layer_id
+        )
+        had_remote_copy = st.remote_layer_id == layer_id
+        self._invalidate_layer(KIND_KV, layer_id)
+        reuse = cp_gathered_full or (
+            cp_gathered_chunk and (prefix_broadcast_pending or had_remote_copy)
+        )
+        if not reuse and not self._is_layer_owned(layer_id):
+            return
+        super().set_mla_kv_buffer(
+            layer, loc_info, cache_k_nope, cache_k_rope, layer_id
+        )
+        if reuse:
+            # The owner must skip the next collective along with its peers.
+            st.remote_layer_id = layer_id
 
-    def set_mla_kv_buffer(
-        self, layer, loc_info, cache_k_nope, cache_k_rope, layer_id_override=None
+    def set_index_k_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        cp_gathered_full: bool = False,
+        cp_gathered_chunk: bool = False,
     ):
-        layer_id = layer.layer_id if layer_id_override is None else layer_id_override
-        if self._can_write_kv(layer_id):
-            super().set_mla_kv_buffer(
-                layer, loc_info, cache_k_nope, cache_k_rope, layer_id
-            )
+        st = self._split_state(KIND_INDEX)
+        prefix_broadcast_pending = (
+            st.pending_remote_broadcast and st.pending_remote_layer_id == layer_id
+        )
+        had_remote_copy = st.remote_layer_id == layer_id
+        self._invalidate_layer(KIND_INDEX, layer_id)
+        if (
+            cp_gathered_full
+            or (cp_gathered_chunk and (prefix_broadcast_pending or had_remote_copy))
+        ) and self.index_k_scale_dtype is None:
+            if self._is_layer_owned(layer_id):
+                super().set_index_k_buffer(layer_id, loc, index_k)
+            else:
+                self._store_remote_index_copy(loc, index_k)
+            st.remote_layer_id = layer_id
+            return
+        if not self._is_layer_owned(layer_id):
+            return
+        super().set_index_k_buffer(layer_id, loc, index_k)
 
-    def _drain_broadcasts(self):
-        for kind, st in self._ls_states.items():
-            self._finalize_pending_kind(kind, set_remote_layer_id=False)
-            st.remote_layer_id = None
+    def _store_remote_index_copy(self, loc, index_k):
+        if loc.numel() == 0:
+            return
+        pages = self.remote_index_buffer.view(self.index_k_store_dtype)
+        self._scatter_cache(
+            pages.view(-1, 1, self.index_head_dim),
+            loc.view(-1, 1),
+            index_k.view(-1, 1, self.index_head_dim),
+        )
 
-    def move_kv_cache(self, tgt_loc, src_loc):
-        if tgt_loc.numel():
-            self._drain_broadcasts()
-        super().move_kv_cache(tgt_loc, src_loc)
-
-    def load_cpu_copy(
-        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
-    ):
-        self._drain_broadcasts()
-        super().load_cpu_copy(kv_cache_cpu, indices, mamba_indices, req_pool_index)
-
-    def _clear_buffers(self):
-        self._drain_broadcasts()
-        self._ls_states.clear()
-        super()._clear_buffers()
+    def _scatter_mla_rows(self, dst_buffer, loc, cache_k_nope, cache_k_rope):
+        # Only gathered writes reach the parent setter on a non-owner. Route
+        # its zero-row placeholder to scratch after the usual checks and casts.
+        if dst_buffer.shape[0] == 0:
+            dst_buffer = self.remote_kv_buffer
+        super()._scatter_mla_rows(dst_buffer, loc, cache_k_nope, cache_k_rope)
 
     # PD offsets start at layer_shard_start. Preserve skipped entries within
     # the shard and slice the two tail halves independently.
@@ -301,12 +301,6 @@ class LayerSplitNPUDSATokenToKVPoolV2(NPULayerSplitMixin, NPUDSATokenToKVPoolV2)
     def get_state_layer_ids(self):
         start, end = self._owned_local_layer_range()
         return list(self.model_layer_ids[start:end])
-
-    def get_kv_transfer_layer_span(self, num_entries: int) -> int:
-        start, end = self._owned_local_layer_range()
-        if num_entries != end - start:
-            raise ValueError("Expected one KV transfer entry per owned layer")
-        return num_entries
 
 
 class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):

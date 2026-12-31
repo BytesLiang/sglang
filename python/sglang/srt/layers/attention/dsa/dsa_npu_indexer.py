@@ -48,6 +48,7 @@ if is_npu():
         score_sharded_index_k,
     )
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
+    from sglang.srt.utils.async_probe import maybe_detect_oob
 
     try:
         from sgl_kernel_npu.operators.indexer import (
@@ -102,6 +103,47 @@ def _quantize_npu_indexer_activation(
         x = x @ hadamard
     quantized, scale = dynamic_quant(x.reshape(-1, 128), dst_type=dst_type)
     return quantized.reshape(x.shape), scale.to(scale_type).reshape(x.shape[:-1])
+
+
+def _store_packed_index_k(
+    pool,
+    layer_id: int,
+    loc: torch.Tensor,
+    k: torch.Tensor,
+    k_scale: Optional[torch.Tensor],
+    *,
+    prefer_grouped: bool,
+) -> None:
+    cache = pool.index_key_cache
+    if k_scale is not None:
+        # Fused K preprocessing already rotated and quantized these keys.
+        cache.store_quantized(layer_id, loc, k, k_scale)
+        return
+
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUDSATokenToKVPoolV2
+
+    if isinstance(pool, NPUDSATokenToKVPoolV2) and pool.index_page_size == 128:
+        # LayerSplit invalidates remote copies even for empty writes.
+        pages = cache.get_local_buffer(layer_id)
+        if not pages.shape[0] or not loc.numel():
+            return
+        if pages.is_contiguous() and pages.shape[0] <= (1 << 24):
+            from sgl_kernel_npu.operators.mem_cache import indexer_quant_cache_packed_
+
+            maybe_detect_oob(loc, 0, pages.shape[0] * 128, "NPU DSA index write")
+            rotated = (k @ pool.indexer_hadamard_128).reshape(-1, 128)
+            indexer_quant_cache_packed_(
+                rotated,
+                loc.to(torch.int32).contiguous(),
+                pages,
+                prefer_grouped=prefer_grouped,
+            )
+            return
+
+    k, k_scale = _quantize_npu_indexer_activation(
+        k, pool.indexer_hadamard_128, pool.index_k_store_dtype, pool.index_k_scale_dtype
+    )
+    cache.store_quantized(layer_id, loc, k, k_scale)
 
 
 def plan_indexer_query_shard(
@@ -771,7 +813,7 @@ class DSANPUIndexerMixin:
         )
         q_quant: Optional[torch.Tensor] = None
         q_scale: Optional[torch.Tensor] = None
-        k_fused = False
+        k_scale = None
         q_rope_event = None
         weights_event = None
         can_try_fuse = not (
@@ -820,7 +862,6 @@ class DSANPUIndexerMixin:
             indexer_weight_stream = (
                 get_indexer_weight_stream() if weights_event is not None else None
             )
-            k_fused = True
         elif self.rotary_emb is None:
             # skip_rope (index_rope_dim == 0, e.g. Kimi K3.1): the indexer
             # q/k carry no rope part at all, so skip the rope split/apply
@@ -1006,19 +1047,20 @@ class DSANPUIndexerMixin:
                 "NPU LSA does not support quantized indexer KV. "
                 "Use --kv-cache-dtype bfloat16; INT8 model weights remain supported."
             )
-        if use_quant_indexer and not k_fused:
-            k, k_scale = _quantize_npu_indexer_activation(
-                k,
-                pool.indexer_hadamard_128,
-                pool.index_k_store_dtype,
-                pool.index_k_scale_dtype,
-            )
         index_cache = getattr(pool, "index_key_cache", None)
         if use_quant_indexer and index_cache is None:
+            if k_scale is None:
+                k, k_scale = _quantize_npu_indexer_activation(
+                    k,
+                    pool.indexer_hadamard_128,
+                    pool.index_k_store_dtype,
+                    pool.index_k_scale_dtype,
+                )
             pool.set_index_k_scale_buffer(layer_id, indexer_cache_loc, k_scale)
         if use_quant_indexer and index_cache is not None:
-            # V2 owns both fields in one page. Submit the pair exactly once.
-            index_cache.store_quantized(layer_id, indexer_cache_loc, k, k_scale)
+            _store_packed_index_k(
+                pool, layer_id, indexer_cache_loc, k, k_scale, prefer_grouped=is_prefill
+            )
         elif getattr(pool, "layer_shard_enabled", False):
             # The split pool caches the CP-gathered full-sequence index rows
             # on non-owner ranks, skipping the get-time owner broadcast.

@@ -94,6 +94,7 @@ from sglang.srt.disaggregation.utils import (
     get_spec_kv_layout,
     is_abort_failure_reason,
     pp_local_result_key,
+    state_payload_item_lens,
     state_wire,
 )
 from sglang.srt.environ import envs
@@ -3181,7 +3182,7 @@ class CommonKVSender(BaseKVSender):
                 if indices is None or len(indices) == 0:
                     continue
                 state_type = args.state_types[i]
-                item_bytes = sum(args.state_item_lens[i])
+                item_bytes = sum(state_payload_item_lens(args, i))
                 if state_type == StateType.DSA_TAIL:
                     # The descriptor names two live segments of one ring row.
                     _, _, first, _, second, ring_size = indices

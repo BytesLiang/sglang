@@ -12,6 +12,7 @@ from sglang.srt.server_args import ServerArgs
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.hardware_backend.npu.disaggregation import DSAIndexLayout
 
 
 class StateType(str, enum.Enum):
@@ -99,6 +100,7 @@ class KVArgs:
     state_item_lens: List[List[int]]
     state_layer_ids: List[List[int]]
     # Per-tensor TP slice dim, used when prefill/decode attn_tp_size differ.
+    # NPU V2 DSA uses this slot for the token span of each index page.
     state_dim_per_tensor: List[List[int]]
     # Number of rows before the slice axis in each per-slot state tensor.
     state_slice_outer_counts: List[List[int]]
@@ -112,6 +114,9 @@ class KVArgs:
     swa_kv_cache_layout: Optional[str]
     # NIXL KV packing: an SWA hybrid of NHD MHA pools (see setup_state_kv_args).
     kv_packable: bool = False
+    # One combined NPU KV row per target layer, including elided entries.
+    uses_npu_v2_kv_layout: bool = False
+    dsa_index_layout: Optional[DSAIndexLayout] = None
     # PD sends a full copy of this Index-K state to each Decode DCP rank.
     dsa_index_k_replicated_on_decode: bool = False
     dsa_index_k_token_bytes: Optional[Tuple[int, int]] = None

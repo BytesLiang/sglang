@@ -492,6 +492,14 @@ def _apply_metadata_gate(polls, decode_reqs, metadata_buffers) -> None:
                 polls[i] = int(KVPoll.Transferring)
 
 
+def state_payload_item_lens(kv_args: KVArgs, index: int) -> List[int]:
+    """Bytes addressed by one payload index, which may name part of a row."""
+    layout = getattr(kv_args, "dsa_index_layout", None)
+    if layout is not None and index == layout.state_index:
+        return layout.page_lens
+    return kv_args.state_item_lens[index]
+
+
 def kv_layout_signature(kv_args: KVArgs) -> int:
     """Identify the KV layout a checksum digests.
 
@@ -514,6 +522,17 @@ def kv_layout_signature(kv_args: KVArgs) -> int:
         [list(lens) for lens in kv_args.state_item_lens],
         list(getattr(kv_args, "state_window_tails", None) or ()),
     )
+    if getattr(kv_args, "uses_npu_v2_kv_layout", False):
+        from sglang.srt.runtime_context import get_parallel
+
+        # Equal row sizes do not imply equal bytes after DCP redistribution
+        # or when two layer shards own different sets of layers.
+        layout += (
+            get_parallel().attn_dcp_size,
+            list(kv_args.kv_layer_ids),
+            [list(ids) for ids in kv_args.state_layer_ids],
+            [list(dims) for dims in kv_args.state_dim_per_tensor],
+        )
     raw = hashlib.blake2b(repr(layout).encode(), digest_size=8).digest()
     return int.from_bytes(raw, "big") >> 1 | 1
 
@@ -1705,9 +1724,14 @@ def build_kv_layer_ids(
     # The owner region reports the ids its entries pair by. A unified pool's
     # owner region is one whole-envelope entry with none, yet a pool wrapping
     # one token KV view still pairs its draft's entries by id.
-    layer_ids = list(storage.regions(storage.owner).layer_ids)
+    owner = storage.regions(storage.owner)
+    layer_ids = list(owner.layer_ids)
     if not layer_ids and token_to_kv_pool.layer_router.wrapped_view() is None:
-        return []
+        # A final layer shard can own no target layers but still send the draft.
+        from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMainKVMixin
+
+        if not isinstance(token_to_kv_pool, NPUMainKVMixin) or owner.ptrs:
+            return []
     if draft_token_to_kv_pool is None:
         return layer_ids
 
@@ -1847,7 +1871,7 @@ def append_state_component(
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
     if getattr(pool, "use_dsa", False):
-        pool = pool.full_kv_pool
+        pool = getattr(pool, "full_kv_pool", pool)
     if not pool.kpool_use_compress:
         return []
 
@@ -2109,7 +2133,10 @@ def setup_state_kv_args(
     entries skip them, and the wire check and the checksum filter find them
     there."""
     from sglang.srt.disaggregation.base.conn import StateType
-    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+        NPUMainKVMixin,
+        NPUMLATokenToKVPool,
+    )
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
     from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA
     from sglang.srt.mem_cache.kv.memory.views import MLAKVView
@@ -2118,6 +2145,7 @@ def setup_state_kv_args(
 
     kv_args.state_types = []
     kv_args.dsa_index_k_token_bytes = None
+    kv_args.dsa_index_layout = None
     kv_args.state_sub_pools = []
     kv_args.state_wire_keys = []
     kv_args.state_data_ptrs = []
@@ -2211,6 +2239,13 @@ def setup_state_kv_args(
         is_mla_backend(owner_view) and StateType.MAMBA in kv_args.state_types
     )
     kv_args.hidden_kv_layers = total_kv_layers
+    kv_args.uses_npu_v2_kv_layout = isinstance(owner_view, NPUMainKVMixin)
+    if kv_args.uses_npu_v2_kv_layout and StateType.DSA in kv_args.state_types:
+        from sglang.srt.hardware_backend.npu.disaggregation import describe_index_layout
+
+        kv_args.dsa_index_layout = describe_index_layout(
+            owner_view, draft_token_to_kv_pool, kv_args
+        )
     if isinstance(owner_view, NPUMLATokenToKVPool):
         owner_view.configure_pd_dcp(kv_args)
         kv_args.draft_kv_layers = (

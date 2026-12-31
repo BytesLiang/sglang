@@ -193,6 +193,7 @@ class KvChecksumComputer:
         draft KV ring's and corrector window's two entries (rows and floor):
         they are addressed per position, not by the request's state slots."""
         from sglang.srt.disaggregation.base.conn import StateType
+        from sglang.srt.disaggregation.utils import state_payload_item_lens
 
         state_types = list(kv_args.state_types)
         keep = list(range(len(state_types)))
@@ -205,7 +206,7 @@ class KvChecksumComputer:
             kv_data_ptrs=kv_args.kv_data_ptrs,
             kv_item_lens=kv_args.kv_item_lens,
             state_data_ptrs=[kv_args.state_data_ptrs[i] for i in keep],
-            state_item_lens=[kv_args.state_item_lens[i] for i in keep],
+            state_item_lens=[state_payload_item_lens(kv_args, i) for i in keep],
             state_types=[state_types[i] for i in keep],
         )
         computer._entry_positions = keep

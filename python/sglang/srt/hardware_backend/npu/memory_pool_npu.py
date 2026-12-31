@@ -787,6 +787,9 @@ class NPUMainKVMixin:
     write_loc_is_dcp_resolved = True
     rows_are_dcp_collapsed = False
 
+    def get_kv_layer_ids(self) -> list[int]:
+        return list(self.model_layer_ids) if self.kv_buffer else []
+
     def __init__(
         self,
         *args,

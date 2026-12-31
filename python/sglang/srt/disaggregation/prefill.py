@@ -273,9 +273,15 @@ def _transfer_start_layer(*, pool, hf_text_config, split_layer_ids=None) -> int:
 def _set_stage_list_offsets(kv_args, *, pool, model_config, layer_shard_enabled):
     # Where this PP stage's entries sit in the lists of a peer holding the model.
     if layer_shard_enabled:
-        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = (
-            pool.layer_shard_start
-        )
+        view = pool.layer_router.wrapped_view() if _is_npu else None
+        if view is None:
+            start = pool.layer_shard_start
+        else:
+            # The NPU child numbers full-attention layers within this PP stage.
+            start = _transfer_start_layer(
+                pool=pool, hf_text_config=model_config.hf_text_config
+            ) + (view.layer_shard_start - view.start_layer)
+        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = start
         return
     full_layer_ids = model_config.full_attention_layer_ids
     swa_layer_ids = model_config.swa_attention_layer_ids
@@ -326,7 +332,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
     of the request's last send."""
     page_size = scheduler.token_to_kv_pool_allocator.page_size
 
-    def state_page_indices(kv_indices: torch.Tensor):
+    def state_page_indices(kv_indices: torch.Tensor, page_size: int = page_size):
         if not host_indices:
             return kv_to_page_indices(kv_indices, page_size)
         # Copied to the host for the send below, behind the device ids.
@@ -398,10 +404,13 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
         # suffix, positionally matching decode's _dsa_pages_payload.
+        kv_args = scheduler.disagg_prefill_bootstrap_queue.kv_manager.kv_args
+        layout = getattr(kv_args, "dsa_index_layout", None)
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
-            ]
+            ],
+            layout.page_tokens if layout is not None else page_size,
         )
 
     def _dsa_tail_payload():
@@ -747,11 +756,13 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
-        layer_shard_enabled = getattr(
-            self.token_to_kv_pool, "layer_shard_enabled", False
-        )
-        layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
-        layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
+        # On NPU the full-attention child of a hybrid owns the layer shard.
+        shard_pool = self.token_to_kv_pool
+        if _is_npu:
+            shard_pool = shard_pool.layer_router.wrapped_view() or shard_pool
+        layer_shard_enabled = getattr(shard_pool, "layer_shard_enabled", False)
+        layer_shard_rank = getattr(shard_pool, "layer_shard_rank", None)
+        layer_shard_size = getattr(shard_pool, "layer_shard_size", 1)
         # DSV4's draft is its own wire component (its SWA ring), which every
         # rank must register for the per-stage state wires to pair — a rank
         # without the component would be refused by the bootstrap's wire check.
@@ -782,7 +793,7 @@ class PrefillBootstrapQueue:
             # NPU MLA pools report one entry per layer per buffer group
             # (latent k/v, indexer k, fp8 index scale), so the layer span is
             # the entry count divided by the group count, not the raw count.
-            span = getattr(self.token_to_kv_pool, "get_kv_transfer_layer_span", None)
+            span = getattr(shard_pool, "get_kv_transfer_layer_span", None)
             kv_args.prefill_end_layer = kv_args.prefill_start_layer + (
                 span(len(kv_data_ptrs)) if span is not None else len(kv_data_ptrs)
             )

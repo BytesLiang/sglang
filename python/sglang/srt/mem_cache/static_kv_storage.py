@@ -950,7 +950,10 @@ class _StaticStateEntries(msgspec.Struct, frozen=True, kw_only=True):
 
 def _static_owner_region(token_to_kv_pool) -> Region:
     """The KV entries a static pool registers."""
-    from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
+    from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+        NPUMainKVMixin,
+        NPUMLATokenToKVPool,
+    )
     from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 
     if isinstance(token_to_kv_pool, MiniMaxSparseKVPool):
@@ -962,7 +965,9 @@ def _static_owner_region(token_to_kv_pool) -> Region:
     layer_ids = (
         token_to_kv_pool.get_kv_layer_ids()
         if token_to_kv_pool.layer_router.wrapped_view() is not None
-        or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
+        or isinstance(
+            token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool, NPUMainKVMixin)
+        )
         or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
         else ()
     )
@@ -1019,6 +1024,7 @@ def _static_state_entries(
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.disaggregation.utils import remap_draft_layer_ids
     from sglang.srt.hardware_backend.npu.memory_pool_npu import (
+        NPUDSATokenToKVPoolV2,
         NPUMHATokenToKVPool,
         NPUMLATokenToKVPool,
     )
@@ -1213,14 +1219,14 @@ def _static_state_entries(
             # full-attention sub-pool rather than in the Mamba state above.
             if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                if isinstance(dsa_pool, (NPUMLATokenToKVPool, NPUDSATokenToKVPoolV2)):
                     from sglang.srt.hardware_backend.npu.disaggregation import (
                         register_npu_indexer_state,
                     )
 
                     register_npu_indexer_state(
                         add,
-                        dsa_pool,
+                        token_to_kv_pool,
                         draft_token_to_kv_pool,
                         total_kv_layers,
                     )
@@ -1304,7 +1310,7 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+        elif isinstance(token_to_kv_pool, (NPUMLATokenToKVPool, NPUDSATokenToKVPoolV2)):
             from sglang.srt.hardware_backend.npu.disaggregation import (
                 register_npu_indexer_state,
             )

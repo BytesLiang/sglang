@@ -332,7 +332,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
     of the request's last send."""
     page_size = scheduler.token_to_kv_pool_allocator.page_size
 
-    def state_page_indices(kv_indices: torch.Tensor):
+    def state_page_indices(kv_indices: torch.Tensor, page_size: int = page_size):
         if not host_indices:
             return kv_to_page_indices(kv_indices, page_size)
         # Copied to the host for the send below, behind the device ids.
@@ -404,10 +404,13 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         # (decode_prefix_len, page-aligned), and its rows for a prefix
         # still being restored point at no page yet: send only the
         # suffix, positionally matching decode's _dsa_pages_payload.
+        kv_args = scheduler.disagg_prefill_bootstrap_queue.kv_manager.kv_args
+        layout = getattr(kv_args, "dsa_index_layout", None)
         return state_page_indices(
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
-            ]
+            ],
+            layout.page_tokens if layout is not None else page_size,
         )
 
     def _dsa_tail_payload():

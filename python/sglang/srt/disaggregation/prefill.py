@@ -273,9 +273,15 @@ def _transfer_start_layer(*, pool, hf_text_config, split_layer_ids=None) -> int:
 def _set_stage_list_offsets(kv_args, *, pool, model_config, layer_shard_enabled):
     # Where this PP stage's entries sit in the lists of a peer holding the model.
     if layer_shard_enabled:
-        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = (
-            pool.layer_shard_start
-        )
+        view = pool.layer_router.wrapped_view() if _is_npu else None
+        if view is None:
+            start = pool.layer_shard_start
+        else:
+            # The NPU child numbers full-attention layers within this PP stage.
+            start = _transfer_start_layer(
+                pool=pool, hf_text_config=model_config.hf_text_config
+            ) + (view.layer_shard_start - view.start_layer)
+        kv_args.prefill_start_layer = kv_args.prefill_swa_start_layer = start
         return
     full_layer_ids = model_config.full_attention_layer_ids
     swa_layer_ids = model_config.swa_attention_layer_ids
@@ -747,11 +753,13 @@ class PrefillBootstrapQueue:
             self.scheduler.tp_worker.model_runner.kv_cache_dtype_str
         )
         kv_args.kv_layout = get_pd_kv_layout(self.token_to_kv_pool)
-        layer_shard_enabled = getattr(
-            self.token_to_kv_pool, "layer_shard_enabled", False
-        )
-        layer_shard_rank = getattr(self.token_to_kv_pool, "layer_shard_rank", None)
-        layer_shard_size = getattr(self.token_to_kv_pool, "layer_shard_size", 1)
+        # On NPU the full-attention child of a hybrid owns the layer shard.
+        shard_pool = self.token_to_kv_pool
+        if _is_npu:
+            shard_pool = shard_pool.layer_router.wrapped_view() or shard_pool
+        layer_shard_enabled = getattr(shard_pool, "layer_shard_enabled", False)
+        layer_shard_rank = getattr(shard_pool, "layer_shard_rank", None)
+        layer_shard_size = getattr(shard_pool, "layer_shard_size", 1)
         # DSV4's draft is its own wire component (its SWA ring), which every
         # rank must register for the per-stage state wires to pair — a rank
         # without the component would be refused by the bootstrap's wire check.
@@ -782,7 +790,7 @@ class PrefillBootstrapQueue:
             # NPU MLA pools report one entry per layer per buffer group
             # (latent k/v, indexer k, fp8 index scale), so the layer span is
             # the entry count divided by the group count, not the raw count.
-            span = getattr(self.token_to_kv_pool, "get_kv_transfer_layer_span", None)
+            span = getattr(shard_pool, "get_kv_transfer_layer_span", None)
             kv_args.prefill_end_layer = kv_args.prefill_start_layer + (
                 span(len(kv_data_ptrs)) if span is not None else len(kv_data_ptrs)
             )

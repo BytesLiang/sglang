@@ -1847,7 +1847,7 @@ def append_state_component(
 
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
     if getattr(pool, "use_dsa", False):
-        pool = pool.full_kv_pool
+        pool = getattr(pool, "full_kv_pool", pool)
     if not pool.kpool_use_compress:
         return []
 
